@@ -1309,6 +1309,16 @@ def _run_program_generation(
             db.rollback()
             return
 
+        def _prog_cb(step_msg: str):
+            _set_generation_status(project_id, {
+                "status": "generating",
+                "error": None,
+                "step": step_msg,
+                "started_at": _get_generation_status(project_id).get("started_at") or time.time(),
+                "active_cards_count": len(brief_cards),
+                "sources_count": len(source_docs),
+            })
+
         agent = ProgramAgent()
         result = agent.generate_program(
             project_context=project_context,
@@ -1316,6 +1326,7 @@ def _run_program_generation(
             previous_program_items=previous_items,
             previous_program_version=previous_version_num,
             source_documents=source_docs,
+            progress_cb=_prog_cb,
         )
 
         if _is_program_cancelled(project_id):

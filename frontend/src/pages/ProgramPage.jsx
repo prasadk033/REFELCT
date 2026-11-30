@@ -16,8 +16,7 @@ import {
   listPublishedProgramVersions,
   getPublishedProgramVersion,
   publishProgram,
-  listPublishedBriefVersions,
-  dismissProgramV4ReviewItem
+  listPublishedBriefVersions
 } from '../api.js'
 import ProjectShell from '../components/ProjectShell.jsx'
 import ConfirmModal from '../components/ConfirmModal.jsx'
@@ -300,10 +299,10 @@ export default function ProgramPage() {
           const rawErr = updatedSum?.generation_status?.error || 'Generation encountered an error'
           setError(`Program synthesis failed: ${rawErr}`)
           showToastMsg('✕ Program synthesis failed')
-        } else if (Date.now() - pollStart > 360000) {
+        } else if (Date.now() - pollStart > 900000) {
           cleanupPolling()
           setIsGenerating(false)
-          showToastMsg('Program synthesis is running in the background. Your items will appear shortly.')
+          showToastMsg('Program synthesis is taking longer than expected. Refresh in a moment to check results.')
         }
       } catch (e) {
         // ignore transient errors during poll
@@ -1045,7 +1044,6 @@ export default function ProgramPage() {
           const v4Meta = summary?.v4_metadata || {}
           const v4Reqs = v4Meta.requirements || []
           const v4Exclusions = v4Meta.exclusions || []
-          const v4ReviewCount = (v4Meta.suggested_updates || []).length + (v4Meta.discrepancies || []).length + (v4Meta.conflicts || []).length
           const spacesCount = items.filter(i => (i.type || '').toUpperCase() === 'SPACE').length
           const groupsCount = items.filter(i => (i.type || '').toUpperCase() === 'GROUP').length
 
@@ -1110,15 +1108,6 @@ export default function ProgramPage() {
                   onClick={() => setActiveTab('exclusions')}
                 >
                   Exclusions <span className="prog-tab-count">{v4Exclusions.length}</span>
-                </button>
-                <button
-                  className={`prog-tab-btn ${activeTab === 'review' ? 'active' : ''}`}
-                  onClick={() => setActiveTab('review')}
-                >
-                  Review &amp; Changes{' '}
-                  {v4ReviewCount > 0 && (
-                    <span className="prog-tab-count prog-tab-count-alert">{v4ReviewCount}</span>
-                  )}
                 </button>
                 <button
                   className={`prog-tab-btn ${activeTab === 'questions' ? 'active' : ''}`}
@@ -1462,59 +1451,7 @@ export default function ProgramPage() {
           </div>
         )}
 
-        {/* ── TAB 4: REVIEW & CHANGES (SUGGESTED UPDATES, DISCREPANCIES, CONFLICTS) */}
-        {activeTab === 'review' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', padding: '8px 0' }}>
-            <h2 style={{ margin: 0, fontSize: '16px', fontWeight: 700, color: '#0f172a' }}>
-              Review &amp; Changes
-            </h2>
-            {(['suggested_updates', 'discrepancies', 'conflicts']).map(cat => {
-              const list = summary?.v4_metadata?.[cat] || []
-              const label = cat === 'suggested_updates' ? 'Suggested Updates' : cat === 'discrepancies' ? 'Brief Card vs Raw Discrepancies' : 'Source Conflicts'
-              return (
-                <div key={cat} style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  <h3 style={{ margin: '4px 0 0 0', fontSize: '13.5px', fontWeight: 700, color: '#334155' }}>
-                    {label} ({list.length})
-                  </h3>
-                  {list.length === 0 ? (
-                    <div style={{ padding: '14px', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '8px', fontSize: '12.5px', color: '#64748b' }}>
-                      None recorded.
-                    </div>
-                  ) : (
-                    list.map((entry, idx) => (
-                      <div key={idx} style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '10px', padding: '12px 14px', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px' }}>
-                        <div style={{ fontSize: '13px', color: '#78350f' }}>
-                          <strong>{entry.space_id || entry.field || entry.card_id || 'Review Item'}:</strong>{' '}
-                          {entry.suggestion || entry.difference || entry.question || JSON.stringify(entry)}
-                          {entry.source_ref && <div style={{ fontSize: '11.5px', color: '#92400e', marginTop: '4px' }}>Source: {entry.source_ref}</div>}
-                        </div>
-                        {isWorkingView && (
-                          <button
-                            type="button"
-                            className="prog-btn prog-btn-outline"
-                            onClick={async () => {
-                              try {
-                                const res = await dismissProgramV4ReviewItem(projectId, cat, idx)
-                                setSummary(prev => prev ? { ...prev, v4_metadata: res.v4_metadata } : prev)
-                              } catch (err) {
-                                showToastMsg(err.message || 'Failed to dismiss')
-                              }
-                            }}
-                            style={{ fontSize: '11.5px', padding: '4px 10px', whiteSpace: 'nowrap' }}
-                          >
-                            Dismiss
-                          </button>
-                        )}
-                      </div>
-                    ))
-                  )}
-                </div>
-              )
-            })}
-          </div>
-        )}
-
-        {/* ── TAB 5: AI QUESTIONS & CLARIFICATIONS ──────────────────────────────── */}
+        {/* ── TAB 4: AI QUESTIONS & CLARIFICATIONS ──────────────────────────────── */}
         {activeTab === 'questions' && (
           <div className="prog-questions-container">
             <div className="prog-questions-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>

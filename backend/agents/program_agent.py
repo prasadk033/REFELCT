@@ -906,6 +906,7 @@ class ProgramAgent:
         previous_program_version: Optional[Any] = None,
         chunk_size: int = 25,
         source_documents: Optional[List[Dict[str, Any]]] = None,
+        progress_cb=None,
     ) -> Dict[str, Any]:
         """
         Map-reduce synthesis for large brief datasets (>30 cards) to prevent
@@ -960,6 +961,8 @@ class ProgramAgent:
                 f"ProgramAgent: Processing pass {pass_idx + 1}/{total_passes} "
                 f"({len(chunk_cards)} cards, {len(doc_batch)} doc batch(es))"
             )
+            if progress_cb:
+                progress_cb(f"Analyzing document & card pass {pass_idx + 1} of {total_passes}...")
 
             brief_cards_text = self._format_brief_cards(chunk_cards)
 
@@ -1071,6 +1074,7 @@ class ProgramAgent:
         previous_program_items: Optional[List[Dict[str, Any]]] = None,
         previous_program_version: Optional[int] = None,
         source_documents: Optional[List[Dict[str, Any]]] = None,
+        progress_cb=None,
     ) -> Dict[str, Any]:
         """
         Generate structured Program Items and AI Questions from current workspace Brief Cards,
@@ -1115,6 +1119,7 @@ class ProgramAgent:
                 previous_program_version=previous_program_version,
                 chunk_size=CHUNK_SIZE,
                 source_documents=source_documents,
+                progress_cb=progress_cb,
             )
 
         banner = (
