@@ -16,7 +16,8 @@ import {
   listPublishedProgramVersions,
   getPublishedProgramVersion,
   publishProgram,
-  listPublishedBriefVersions
+  listPublishedBriefVersions,
+  dismissProgramV4ReviewItem
 } from '../api.js'
 import ProjectShell from '../components/ProjectShell.jsx'
 import ConfirmModal from '../components/ConfirmModal.jsx'
@@ -1040,64 +1041,98 @@ export default function ProgramPage() {
         )}
 
         {/* ── Metrics Summary Bar ──────────────────────────────────────────────── */}
-        <section className="prog-metrics-bar">
-          <div className="prog-metric-card">
-            <span className="prog-metric-label">Total Items</span>
-            <span className="prog-metric-value">{items.length}</span>
-          </div>
-          <div className="prog-metric-card">
-            <span className="prog-metric-label">Spaces</span>
-            <span className="prog-metric-value prog-color-space">
-              {items.filter(i => (i.type || '').toUpperCase() === 'SPACE').length}
-            </span>
-          </div>
-          <div className="prog-metric-card">
-            <span className="prog-metric-label">Requirements</span>
-            <span className="prog-metric-value prog-color-req">
-              {items.filter(i => (i.type || '').toUpperCase() === 'REQUIREMENT').length}
-            </span>
-          </div>
-          <div className="prog-metric-card">
-            <span className="prog-metric-label">Functions</span>
-            <span className="prog-metric-value prog-color-func">
-              {items.filter(i => (i.type || '').toUpperCase() === 'FUNCTION').length}
-            </span>
-          </div>
-          <div className="prog-metric-card">
-            <span className="prog-metric-label">Under Review</span>
-            <span className="prog-metric-value prog-color-review">
-              {items.filter(i => (i.status || '').toUpperCase() === 'UNDER_REVIEW').length}
-            </span>
-          </div>
-          <div
-            className={`prog-metric-card prog-metric-clickable ${openQuestions.length > 0 ? 'has-questions' : ''}`}
-            onClick={() => setActiveTab('questions')}
-          >
-            <span className="prog-metric-label">AI Questions</span>
-            <span className="prog-metric-value prog-color-questions">
-              {openQuestions.length}
-            </span>
-          </div>
-        </section>
+        {(() => {
+          const v4Meta = summary?.v4_metadata || {}
+          const v4Reqs = v4Meta.requirements || []
+          const v4Exclusions = v4Meta.exclusions || []
+          const v4ReviewCount = (v4Meta.suggested_updates || []).length + (v4Meta.discrepancies || []).length + (v4Meta.conflicts || []).length
+          const spacesCount = items.filter(i => (i.type || '').toUpperCase() === 'SPACE').length
+          const groupsCount = items.filter(i => (i.type || '').toUpperCase() === 'GROUP').length
 
-        {/* ── Main Tab Navigation: Program Items vs AI Questions ────────────────── */}
-        <div className="prog-tabs-bar">
-          <button
-            className={`prog-tab-btn ${activeTab === 'items' ? 'active' : ''}`}
-            onClick={() => setActiveTab('items')}
-          >
-            Program Items <span className="prog-tab-count">{items.length}</span>
-          </button>
-          <button
-            className={`prog-tab-btn ${activeTab === 'questions' ? 'active' : ''}`}
-            onClick={() => setActiveTab('questions')}
-          >
-            AI Clarifications & Questions{' '}
-            {openQuestions.length > 0 && (
-              <span className="prog-tab-count prog-tab-count-alert">{openQuestions.length}</span>
-            )}
-          </button>
-        </div>
+          return (
+            <>
+              <section className="prog-metrics-bar">
+                <div className="prog-metric-card">
+                  <span className="prog-metric-label">Spaces</span>
+                  <span className="prog-metric-value prog-color-space">{spacesCount}</span>
+                </div>
+                <div className="prog-metric-card">
+                  <span className="prog-metric-label">Groups</span>
+                  <span className="prog-metric-value">{groupsCount}</span>
+                </div>
+                <div
+                  className="prog-metric-card prog-metric-clickable"
+                  onClick={() => setActiveTab('requirements')}
+                >
+                  <span className="prog-metric-label">Requirements</span>
+                  <span className="prog-metric-value prog-color-req">{v4Reqs.length}</span>
+                </div>
+                <div
+                  className="prog-metric-card prog-metric-clickable"
+                  onClick={() => setActiveTab('exclusions')}
+                >
+                  <span className="prog-metric-label">Exclusions</span>
+                  <span className="prog-metric-value">{v4Exclusions.length}</span>
+                </div>
+                <div className="prog-metric-card">
+                  <span className="prog-metric-label">Under Review</span>
+                  <span className="prog-metric-value prog-color-review">
+                    {items.filter(i => (i.status || '').toUpperCase() === 'UNDER_REVIEW').length}
+                  </span>
+                </div>
+                <div
+                  className={`prog-metric-card prog-metric-clickable ${openQuestions.length > 0 ? 'has-questions' : ''}`}
+                  onClick={() => setActiveTab('questions')}
+                >
+                  <span className="prog-metric-label">Open Questions</span>
+                  <span className="prog-metric-value prog-color-questions">
+                    {openQuestions.length}
+                  </span>
+                </div>
+              </section>
+
+              {/* ── Main Tab Navigation ────────────────────────────────────────── */}
+              <div className="prog-tabs-bar">
+                <button
+                  className={`prog-tab-btn ${activeTab === 'items' ? 'active' : ''}`}
+                  onClick={() => setActiveTab('items')}
+                >
+                  Spaces &amp; Groups <span className="prog-tab-count">{items.length}</span>
+                </button>
+                <button
+                  className={`prog-tab-btn ${activeTab === 'requirements' ? 'active' : ''}`}
+                  onClick={() => setActiveTab('requirements')}
+                >
+                  Requirements <span className="prog-tab-count">{v4Reqs.length}</span>
+                </button>
+                <button
+                  className={`prog-tab-btn ${activeTab === 'exclusions' ? 'active' : ''}`}
+                  onClick={() => setActiveTab('exclusions')}
+                >
+                  Exclusions <span className="prog-tab-count">{v4Exclusions.length}</span>
+                </button>
+                <button
+                  className={`prog-tab-btn ${activeTab === 'review' ? 'active' : ''}`}
+                  onClick={() => setActiveTab('review')}
+                >
+                  Review &amp; Changes{' '}
+                  {v4ReviewCount > 0 && (
+                    <span className="prog-tab-count prog-tab-count-alert">{v4ReviewCount}</span>
+                  )}
+                </button>
+                <button
+                  className={`prog-tab-btn ${activeTab === 'questions' ? 'active' : ''}`}
+                  onClick={() => setActiveTab('questions')}
+                >
+                  Questions{' '}
+                  {openQuestions.length > 0 && (
+                    <span className="prog-tab-count prog-tab-count-alert">{openQuestions.length}</span>
+                  )}
+                </button>
+              </div>
+            </>
+          )
+        })()}
 
         {/* ── TAB 1: PROGRAM ITEMS ──────────────────────────────────────────────── */}
         {activeTab === 'items' && (
@@ -1374,7 +1409,112 @@ export default function ProgramPage() {
           </div>
         )}
 
-        {/* ── TAB 2: AI QUESTIONS & CLARIFICATIONS ──────────────────────────────── */}
+        {/* ── TAB 2: REQUIREMENTS (NON-SPATIAL) ─────────────────────────────────── */}
+        {activeTab === 'requirements' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', padding: '8px 0' }}>
+            <h2 style={{ margin: '0 0 4px 0', fontSize: '16px', fontWeight: 700, color: '#0f172a' }}>
+              Non-Spatial Requirements ({(summary?.v4_metadata?.requirements || []).length})
+            </h2>
+            {(summary?.v4_metadata?.requirements || []).length === 0 ? (
+              <div style={{ padding: '32px', textAlign: 'center', background: '#fff', border: '1px solid #e2e8f0', borderRadius: '10px', color: '#64748b', fontSize: '13px' }}>
+                No standalone non-spatial requirements recorded yet. Run Program Generation to extract v4 classifications.
+              </div>
+            ) : (
+              (summary?.v4_metadata?.requirements || []).map((req, idx) => (
+                <div key={req.id || idx} style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: '10px', padding: '14px 16px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '6px' }}>
+                    <span style={{ fontSize: '11px', fontWeight: 700, padding: '2px 8px', borderRadius: '8px', background: '#eff6ff', color: '#1d4ed8' }}>
+                      {req.spatial_implication || 'None established'}
+                    </span>
+                    <span style={{ fontSize: '11.5px', color: '#64748b' }}>
+                      {req.source_ref || 'Project brief'}
+                    </span>
+                  </div>
+                  <p style={{ margin: 0, fontSize: '13.5px', color: '#0f172a', fontWeight: 500 }}>{req.statement}</p>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {/* ── TAB 3: EXCLUSIONS ─────────────────────────────────────────────────── */}
+        {activeTab === 'exclusions' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', padding: '8px 0' }}>
+            <h2 style={{ margin: '0 0 4px 0', fontSize: '16px', fontWeight: 700, color: '#0f172a' }}>
+              Exclusions ({(summary?.v4_metadata?.exclusions || []).length})
+            </h2>
+            {(summary?.v4_metadata?.exclusions || []).length === 0 ? (
+              <div style={{ padding: '32px', textAlign: 'center', background: '#fff', border: '1px solid #e2e8f0', borderRadius: '10px', color: '#64748b', fontSize: '13px' }}>
+                No explicit exclusions recorded. Excluded items prevent unwanted spaces from returning on future runs.
+              </div>
+            ) : (
+              (summary?.v4_metadata?.exclusions || []).map((exc, idx) => (
+                <div key={idx} style={{ background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '10px', padding: '14px 16px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                    <span style={{ fontSize: '11px', fontWeight: 700, color: '#b91c1c' }}>EXCLUDED</span>
+                    <span style={{ fontSize: '11.5px', color: '#64748b' }}>{exc.source_ref || ''}</span>
+                  </div>
+                  <p style={{ margin: 0, fontSize: '13.5px', color: '#7f1d1d', fontWeight: 600 }}>{exc.statement}</p>
+                  {exc.scope_note && <p style={{ margin: '4px 0 0 0', fontSize: '12px', color: '#991b1b' }}>{exc.scope_note}</p>}
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {/* ── TAB 4: REVIEW & CHANGES (SUGGESTED UPDATES, DISCREPANCIES, CONFLICTS) */}
+        {activeTab === 'review' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', padding: '8px 0' }}>
+            <h2 style={{ margin: 0, fontSize: '16px', fontWeight: 700, color: '#0f172a' }}>
+              Review &amp; Changes
+            </h2>
+            {(['suggested_updates', 'discrepancies', 'conflicts']).map(cat => {
+              const list = summary?.v4_metadata?.[cat] || []
+              const label = cat === 'suggested_updates' ? 'Suggested Updates' : cat === 'discrepancies' ? 'Brief Card vs Raw Discrepancies' : 'Source Conflicts'
+              return (
+                <div key={cat} style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  <h3 style={{ margin: '4px 0 0 0', fontSize: '13.5px', fontWeight: 700, color: '#334155' }}>
+                    {label} ({list.length})
+                  </h3>
+                  {list.length === 0 ? (
+                    <div style={{ padding: '14px', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '8px', fontSize: '12.5px', color: '#64748b' }}>
+                      None recorded.
+                    </div>
+                  ) : (
+                    list.map((entry, idx) => (
+                      <div key={idx} style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '10px', padding: '12px 14px', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px' }}>
+                        <div style={{ fontSize: '13px', color: '#78350f' }}>
+                          <strong>{entry.space_id || entry.field || entry.card_id || 'Review Item'}:</strong>{' '}
+                          {entry.suggestion || entry.difference || entry.question || JSON.stringify(entry)}
+                          {entry.source_ref && <div style={{ fontSize: '11.5px', color: '#92400e', marginTop: '4px' }}>Source: {entry.source_ref}</div>}
+                        </div>
+                        {isWorkingView && (
+                          <button
+                            type="button"
+                            className="prog-btn prog-btn-outline"
+                            onClick={async () => {
+                              try {
+                                const res = await dismissProgramV4ReviewItem(projectId, cat, idx)
+                                setSummary(prev => prev ? { ...prev, v4_metadata: res.v4_metadata } : prev)
+                              } catch (err) {
+                                showToastMsg(err.message || 'Failed to dismiss')
+                              }
+                            }}
+                            style={{ fontSize: '11.5px', padding: '4px 10px', whiteSpace: 'nowrap' }}
+                          >
+                            Dismiss
+                          </button>
+                        )}
+                      </div>
+                    ))
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        )}
+
+        {/* ── TAB 5: AI QUESTIONS & CLARIFICATIONS ──────────────────────────────── */}
         {activeTab === 'questions' && (
           <div className="prog-questions-container">
             <div className="prog-questions-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>

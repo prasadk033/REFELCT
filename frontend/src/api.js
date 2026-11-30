@@ -291,6 +291,14 @@ export async function getProgramSummary(projectId) {
   return apiFetch(`/api/projects/${projectId}/program`);
 }
 
+export async function dismissProgramV4ReviewItem(projectId, category, index) {
+  return apiFetch(`/api/projects/${projectId}/program/v4/dismiss`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ category, index }),
+  });
+}
+
 export async function listProgramItems(projectId, filters = {}) {
   const params = new URLSearchParams();
   if (filters.type) params.set('type', filters.type);

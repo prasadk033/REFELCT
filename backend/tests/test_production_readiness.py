@@ -312,6 +312,109 @@ class ProductionReadinessTests(unittest.TestCase):
         self.assertEqual(source.processing_status, "paused")
         self.assertIn("timeout/restart", source.processing_error)
 
+    def test_program_v4_only_groups_and_spaces_enter_program_table(self):
+        """Verify v4 classification: only GROUP and SPACE enter program_items; no boilerplate questions."""
+        from agents.program_agent import ProgramAgent
+        agent = ProgramAgent()
+        brief_cards = [
+            {"id": "c1", "title": "Bedrooms", "content": "Three bedrooms, each sleeping two."},
+            {"id": "c2", "title": "Sustainability", "content": "Building must be sustainable."},
+        ]
+        v4_output = {
+            "groups": [{"id": "G1", "name": "Residential Wing", "source_ref": "Brief p.1", "card_ids": ["c1"]}],
+            "spaces": [
+                {
+                    "id": "S1",
+                    "name": "Bedroom",
+                    "origin": "Stated",
+                    "scope": "New",
+                    "certainty": "Required",
+                    "quantity": 3,
+                    "attributes": [{"type": "capacity", "value": "2 each", "source_ref": "Brief p.1"}],
+                    "source_ref": "Brief p.1",
+                    "card_ids": ["c1"],
+                },
+                {
+                    "id": "S2",
+                    "name": "Cold Store",
+                    "origin": "Inferred",
+                    "scope": "New",
+                    "certainty": "Required",
+                    "derivation": {
+                        "source_text": "Hold 2,000 chilled meals on site.",
+                        "step": "Bulk chilled meals require dedicated cold storage.",
+                        "basis": "Objects",
+                        "why_no_existing_space": "Kitchen has no bulk cold storage.",
+                    },
+                    "source_ref": "Brief p.2",
+                    "card_ids": [],
+                },
+            ],
+            "requirements": [
+                {"id": "R1", "statement": "Building must be sustainable.", "card_ids": ["c2"], "spatial_implication": "None established"}
+            ],
+            "pending_needs": [
+                {"id": "P1", "activity": "Visitor screening", "source_ref": "Brief p.3", "question": "Does screening happen within reception, or in its own area?"},
+                {"id": "P2", "activity": "Occasional dinner", "source_ref": "Brief p.3", "question": None},
+            ],
+            "program_items": [
+                {"name": "Cooking Activity", "type": "FUNCTION", "source_brief_card_ids": ["c1"]}
+            ],
+        }
+        items, questions, nr, audit, _ = agent._validate_program_output(v4_output, brief_cards)
+        types = {it["type"] for it in items}
+        self.assertEqual(types, {"GROUP", "SPACE"})
+        self.assertEqual(len(items), 3)
+        inferred = [it for it in items if it["name"] == "Cold Store"][0]
+        self.assertEqual(inferred["status"], "UNDER_REVIEW")
+        self.assertIn("Inferred — awaiting architect confirmation", inferred["notes"])
+        # Only P1 had a material question; P2 (question=None) and R1 (c2) do NOT produce boilerplate questions
+        self.assertEqual(len(questions), 1)
+        self.assertIn("screening", questions[0]["question"].lower())
+        self.assertTrue(audit["is_fully_accounted"])
+
+    def test_program_v4_chunks_large_raw_documents_without_truncation(self):
+        """Verify large raw documents are chunked cleanly with zero end-of-file loss."""
+        from agents.program_agent import ProgramAgent
+        agent = ProgramAgent()
+        long_doc = ("R" * 20000) + " END_OF_SCHEDULE_MUST_SURVIVE"
+        batches = agent._chunk_source_documents(
+            [{"file_name": "Schedule.pdf", "file_type": "pdf", "content_snippet": long_doc}],
+            chunk_size=9000,
+            overlap=300,
+        )
+        self.assertEqual(len(batches), 3)
+        self.assertIn("END_OF_SCHEDULE_MUST_SURVIVE", batches[-1][0]["text"])
+
+    def test_program_v4_metadata_persists_and_architect_edits_protected(self):
+        """Verify v4 non-space records persist via ActivityLog and update_program_item marks ARCHITECT."""
+        from routes.program import _save_program_v4_metadata, _load_program_v4_metadata, update_program_item
+        v4_payload = {
+            "requirements": [{"id": "R1", "statement": "Acoustic privacy", "spatial_implication": "Applies to existing spaces"}],
+            "exclusions": [{"statement": "No auditorium", "source_ref": "Brief p.4"}],
+            "discrepancies": [],
+            "suggested_updates": [{"space_id": "S1", "suggestion": "Add screening note"}],
+        }
+        _save_program_v4_metadata(self.db, self.project.id, self.user.id, v4_payload)
+        self.db.commit()
+        loaded = _load_program_v4_metadata(self.db, self.project.id)
+        self.assertEqual(len(loaded["requirements"]), 1)
+        self.assertEqual(loaded["exclusions"][0]["statement"], "No auditorium")
+
+        ai_item = ProgramItem(
+            id=str(uuid.uuid4()),
+            project_id=self.project.id,
+            name="Reception",
+            type="SPACE",
+            status="CONFIRMED",
+            created_by="AI",
+        )
+        self.db.add(ai_item)
+        self.db.commit()
+        update_program_item(ai_item.id, {"area": 25.0}, user=self.user, db=self.db)
+        self.db.refresh(ai_item)
+        self.assertEqual(ai_item.created_by, "ARCHITECT")
+
 
 if __name__ == "__main__":
     unittest.main()

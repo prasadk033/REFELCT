@@ -138,6 +138,83 @@ def _sanitize_program_error(err: Exception) -> str:
     return err_str[:250]
 
 
+def _save_program_v4_metadata(db: Session, project_id: str, user_id: str, v4_meta: Dict[str, Any]):
+    """Persist Program v4 non-space classifications (requirements, exclusions, discrepancies, suggested_updates) durably."""
+    import json
+    from db import ActivityLog
+    payload = v4_meta or {}
+    r = _get_redis_client()
+    if r:
+        try:
+            r.set(f"reflect:program_v4:{project_id}", json.dumps(payload), ex=86400 * 30)
+        except Exception as exc:
+            logger.debug(f"Redis program_v4 write error: {exc}")
+    existing = (
+        db.query(ActivityLog)
+        .filter(ActivityLog.project_id == project_id, ActivityLog.event_type == "program_v4_metadata")
+        .order_by(ActivityLog.created_at.desc())
+        .first()
+    )
+    serialized = json.dumps(payload, default=str)
+    if existing:
+        existing.description = serialized
+        existing.created_at = utc_now()
+    else:
+        db.add(
+            ActivityLog(
+                id=str(uuid.uuid4()),
+                user_id=user_id,
+                project_id=project_id,
+                event_type="program_v4_metadata",
+                title="Program v4 Classifications",
+                description=serialized,
+            )
+        )
+
+
+def _load_program_v4_metadata(db: Session, project_id: str) -> Dict[str, Any]:
+    """Load persisted Program v4 non-space classifications from Redis or PostgreSQL ActivityLog."""
+    import json
+    from db import ActivityLog
+    empty = {
+        "requirements": [],
+        "exclusions": [],
+        "discrepancies": [],
+        "suggested_updates": [],
+        "pending_needs": [],
+        "ambiguous": [],
+        "spatial_clarifications": [],
+        "conflicts": [],
+        "context": [],
+    }
+    r = _get_redis_client()
+    if r:
+        try:
+            raw = r.get(f"reflect:program_v4:{project_id}")
+            if raw:
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8")
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    return {**empty, **parsed}
+        except Exception:
+            pass
+    row = (
+        db.query(ActivityLog)
+        .filter(ActivityLog.project_id == project_id, ActivityLog.event_type == "program_v4_metadata")
+        .order_by(ActivityLog.created_at.desc())
+        .first()
+    )
+    if row and row.description:
+        try:
+            parsed = json.loads(row.description)
+            if isinstance(parsed, dict):
+                return {**empty, **parsed}
+        except Exception:
+            pass
+    return empty
+
+
 def _set_generation_status(project_id: str, status_data: Dict[str, Any]):
     """Set generation status across processes via Redis with in-memory fallback."""
     _generation_status[project_id] = status_data
@@ -414,10 +491,12 @@ def get_program_summary(
 
     total = len(items)
     spaces = sum(1 for it in items if it.type == "SPACE")
+    groups = sum(1 for it in items if it.type == "GROUP")
     requirements = sum(1 for it in items if it.type == "REQUIREMENT")
     functions = sum(1 for it in items if it.type == "FUNCTION")
     under_review = sum(1 for it in items if it.status == "UNDER_REVIEW")
     open_questions = sum(1 for q in questions if q.status == "OPEN")
+    v4_meta = _load_program_v4_metadata(db, project_id)
 
     # Get latest published brief version for this project
     latest_brief_version = db.query(BriefPublishedVersion).filter(
@@ -477,10 +556,12 @@ def get_program_summary(
         "sources_count": sources_count,
         "total_items": total,
         "spaces": spaces,
+        "groups": groups,
         "requirements": requirements,
         "functions": functions,
         "under_review": under_review,
         "open_questions": open_questions,
+        "v4_metadata": v4_meta,
         "source_brief_version": source_brief_info,
         "previous_program_version": prev_program_info,
         "latest_published_version": {
@@ -491,6 +572,29 @@ def get_program_summary(
         "generation_status": _get_generation_status(project_id),
         "coverage_audit": _get_generation_status(project_id).get("coverage_audit"),
     }
+
+
+@router.post("/api/projects/{project_id}/program/v4/dismiss")
+def dismiss_program_v4_review_item(
+    project_id: str,
+    body: Dict[str, Any],
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Dismiss a suggested_update, discrepancy, or conflict from Program v4 Review & Changes."""
+    _get_user_project(db, project_id, user.id)
+    category = str(body.get("category") or "").strip()
+    idx = body.get("index")
+    if category not in {"suggested_updates", "discrepancies", "conflicts"} or not isinstance(idx, int):
+        raise HTTPException(status_code=400, detail="Valid category and integer index required.")
+    v4_meta = _load_program_v4_metadata(db, project_id)
+    items = list(v4_meta.get(category) or [])
+    if 0 <= idx < len(items):
+        items.pop(idx)
+        v4_meta[category] = items
+        _save_program_v4_metadata(db, project_id, user.id, v4_meta)
+        db.commit()
+    return {"status": "dismissed", "v4_metadata": v4_meta}
 
 
 # ── Working Program Items ─────────────────────────────────────────────────────
@@ -611,7 +715,7 @@ def update_program_item(
             value = body[field]
             if field == "type" and value:
                 value = value.upper()
-                if value not in {"SPACE", "REQUIREMENT", "FUNCTION"}:
+                if value not in {"SPACE", "GROUP", "REQUIREMENT", "FUNCTION"}:
                     value = "SPACE"
             if field == "status" and value:
                 value = value.upper()
@@ -619,6 +723,8 @@ def update_program_item(
                     value = "PROVISIONAL"
             setattr(item, field, value)
 
+    # Protect architect-modified AI rows from being overwritten on future re-runs
+    item.created_by = "ARCHITECT"
     item.updated_at = utc_now()
     db.commit()
     db.refresh(item)
@@ -1106,23 +1212,17 @@ def _run_program_generation(
                 "source_document": c.source_document,
             })
 
-        # 2. Fetch uploaded source documents & extracted content
+        # 2. Fetch uploaded source documents & full extracted content (zero truncation; ProgramAgent chunks safely)
         source_models = db.query(Source).filter(Source.project_id == project_id).all()
         source_docs = []
-        # Global source budget: 12,000 characters total across all documents combined (~3,000 tokens)
-        # to guarantee the prompt never crowds out the model's 16,384 token context window
-        total_source_models = len(source_models)
-        per_doc_limit = max(1500, 12000 // total_source_models) if total_source_models > 0 else 8000
         for s in source_models:
-            snippet = (s.extracted_text or s.ocr_text or "").strip()
-            if len(snippet) > per_doc_limit:
-                snippet = snippet[:per_doc_limit] + "... [budgeted for context]"
+            raw_text = (s.extracted_text or s.ocr_text or "").strip()
             source_docs.append({
                 "id": s.id,
                 "file_name": s.file_name,
                 "file_type": s.file_type,
                 "description": s.description or "",
-                "content_snippet": snippet,
+                "content_snippet": raw_text,
                 "status": s.approval_status or s.processing_status,
             })
 
@@ -1224,18 +1324,35 @@ def _run_program_generation(
             db.rollback()
             return
 
-        # Clear existing working program items and questions atomically (preserves all published versions)
-        # We do NOT commit here; deletion and insertion are executed in a single atomic transaction
-        db.query(ProgramQuestion).filter(ProgramQuestion.project_id == project_id).delete(synchronize_session=False)
-        db.query(ProgramItem).filter(ProgramItem.project_id == project_id).delete(synchronize_session=False)
+        # R19: Preserve architect-created rows & answered/dismissed/Cultural Context questions; only replace AI-generated working rows
+        preserved_architect_items = (
+            db.query(ProgramItem)
+            .filter(ProgramItem.project_id == project_id, ProgramItem.created_by == "ARCHITECT")
+            .all()
+        )
+        preserved_names = {(it.name or "").strip().lower() for it in preserved_architect_items}
 
-        # Insert new items
-        item_name_to_id = {}
-        for i, item_data in enumerate(result["program_items"], 1):
+        db.query(ProgramQuestion).filter(
+            ProgramQuestion.project_id == project_id,
+            ProgramQuestion.status == "OPEN",
+            ~ProgramQuestion.question.like("[Cultural Context%"),
+        ).delete(synchronize_session=False)
+        db.query(ProgramItem).filter(
+            ProgramItem.project_id == project_id,
+            ProgramItem.created_by != "ARCHITECT",
+        ).delete(synchronize_session=False)
+
+        # Insert new AI-identified items (skipping duplicates of architect-preserved rows)
+        item_name_to_id = {it.name: it.id for it in preserved_architect_items}
+        code_idx = len(preserved_architect_items)
+        for item_data in result["program_items"]:
+            if (item_data["name"] or "").strip().lower() in preserved_names:
+                continue
+            code_idx += 1
             item = ProgramItem(
                 id=str(uuid.uuid4()),
                 project_id=project_id,
-                program_item_code=f"PRG-{i:03d}",
+                program_item_code=f"PRG-{code_idx:03d}",
                 name=item_data["name"],
                 type=item_data["type"],
                 requirement=item_data.get("requirement"),
@@ -1256,35 +1373,19 @@ def _run_program_generation(
 
         db.flush()
 
-        # Fallback: Synthesize clarification questions if model returned fewer than 2
+        # Reconcile against existing open/answered/dismissed questions before inserting
+        existing_q_texts = {
+            (eq.question or "").strip().lower()
+            for eq in db.query(ProgramQuestion).filter(ProgramQuestion.project_id == project_id).all()
+        }
         ai_questions_list = list(result.get("ai_questions") or [])
-        if len(ai_questions_list) < 2:
-            for item_data in result.get("program_items", []):
-                st = (item_data.get("status") or "").upper()
-                name = item_data.get("name") or "Space"
-                has_missing_spec = not item_data.get("area") or not item_data.get("capacity")
-                if st in ("UNDER_REVIEW", "QUESTION") or (has_missing_spec and len(ai_questions_list) < 5):
-                    q_text, q_reason = _build_contextual_question(
-                        name=name,
-                        item_type=item_data.get("type") or "SPACE",
-                        requirement=item_data.get("requirement"),
-                        missing_area=not item_data.get("area"),
-                        missing_capacity=not item_data.get("capacity"),
-                        status=st
-                    )
-                    ai_questions_list.append({
-                        "question": q_text,
-                        "reason": q_reason,
-                        "program_item_reference": name,
-                        "source_brief_card_ids": item_data.get("source_brief_card_ids") or [],
-                        "status": "OPEN",
-                    })
-                    if len(ai_questions_list) >= 5:
-                        break
-        result["ai_questions"] = ai_questions_list
 
-        # Insert AI Questions
-        for q_data in result["ai_questions"]:
+        # Insert material Spatial Clarification / Ambiguous / Conflict / Pending Need questions
+        for q_data in ai_questions_list:
+            q_text = (q_data.get("question") or "").strip()
+            if not q_text or q_text.lower() in existing_q_texts:
+                continue
+            existing_q_texts.add(q_text.lower())
             item_ref_name = q_data.get("program_item_reference")
             matched_item_id = None
             if item_ref_name:
@@ -1297,13 +1398,14 @@ def _run_program_generation(
                 id=str(uuid.uuid4()),
                 project_id=project_id,
                 program_item_id=matched_item_id,
-                question=q_data["question"],
+                question=q_text,
                 reason=q_data.get("reason"),
                 source_brief_card_ids=q_data.get("source_brief_card_ids") or [],
                 status="OPEN",
             )
             db.add(q)
 
+        _save_program_v4_metadata(db, project_id, user_id, result.get("v4_metadata") or {})
         db.commit()
 
         source_info_str = f"{len(brief_cards)} cards, {len(source_docs)} source docs"
