@@ -376,6 +376,11 @@ LOCATION CLUES (DATA):
                     "title": ec.title,
                     "register": ec.research_register,
                     "is_architect_created": ec.run_id is None,
+                    "is_architect_edited": (
+                        ec.run_id is None
+                        or "architect_edited" in (ec.tags or [])
+                        or bool(ec.architect_notes)
+                    ),
                 }
                 for ec in self.db.query(ContextCard)
                 .filter(
@@ -419,6 +424,15 @@ LOCATION CLUES (DATA):
             r"\b(should|must|need to|ought to|has to|recommended|best|ideal|optimal|appropriate|inappropriate|respectful|authentic|locals prefer)\b",
             re.IGNORECASE,
         )
+        seo_reject_rx = re.compile(
+            r"(tripadvisor\.|lonelyplanet\.|culturetrip\.|holidify\.|thrillophilia\.|viator\.|getyourguide\.)",
+            re.IGNORECASE,
+        )
+        plan_ids = {
+            str(q.get("id")).strip()
+            for q in (agent_output.get("research_plan") or [])
+            if isinstance(q, dict) and q.get("id")
+        }
 
         for idx, c in enumerate(cards_out):
             title = (c.get("title") or "").strip()
@@ -432,15 +446,29 @@ LOCATION CLUES (DATA):
                 issues.append(f"Card '{title}' exceeds 70-word body limit ({len(content.split())} words).")
             if idx == 0 and "documented" not in content.lower():
                 issues.append("First card must state the place's documentation level (well/partly/thinly documented).")
+
+            rq = str(c.get("research_question") or "").strip()
+            if plan_ids and rq and rq not in plan_ids:
+                issues.append(f"R15.6 violation: card '{title}' references unknown research_question '{rq}'.")
+
             if reg == "DOCUMENTED":
-                srcs = c.get("sources") or []
+                srcs = [s for s in (c.get("sources") or []) if isinstance(s, dict)]
                 urls = [str(s.get("url") or "").strip() for s in srcs if str(s.get("url") or "").strip().startswith("http")]
                 if not urls:
                     issues.append(f"DOCUMENTED card '{title}' lacks a source URL.")
                 elif opened_urls and not any(u in opened_urls for u in urls):
                     issues.append(f"DOCUMENTED card '{title}' cites a URL not opened via deepseek_read_url.")
+                if any(seo_reject_rx.search(u) for u in urls):
+                    issues.append(f"R7.10 violation: DOCUMENTED card '{title}' cites SEO/aggregator source.")
+                lanes = [s.get("lane") for s in srcs if s.get("lane") is not None]
+                if lanes and all(l == 5 for l in lanes):
+                    issues.append(f"R4.8 violation: DOCUMENTED card '{title}' cannot rely solely on Lane 5 sources.")
+                if lanes and all(l == 3 for l in lanes):
+                    distinct_urls = {u.lower() for u in urls}
+                    if len(distinct_urls) < 2:
+                        issues.append(f"R7.4 violation: DOCUMENTED card '{title}' with only Lane 3 sources requires >= 2 independent sources.")
 
-            # Rulebook v3 checks (R11.8, R11.11, R12.7, R12.9)
+            # Rulebook v3 checks (R11.4, R11.8, R11.11, R12.1, R12.2, R12.7, R12.9)
             inf = c.get("inference")
             if isinstance(inf, dict) and inf:
                 if reg == "UNKNOWN":
@@ -449,15 +477,31 @@ LOCATION CLUES (DATA):
                 i_conf = conf_rank.get((inf.get("confidence") or "MEDIUM").upper(), 2)
                 if i_conf > c_conf:
                     issues.append(f"R11.8 violation: inference confidence exceeds finding confidence on '{title}'.")
+
+                has_evidence = bool((inf.get("evidence") or "").strip())
+                has_meaning = bool((c.get("cultural_meaning") or inf.get("cultural_meaning") or "").strip())
+                has_interp = bool((inf.get("interpretation") or "").strip())
                 dbear = (inf.get("design_bearing") or "").strip()
+                has_limits = bool((inf.get("rests_on") or "").strip() and (inf.get("would_change_if") or "").strip())
+                if not (has_evidence and has_meaning and has_interp and dbear and has_limits):
+                    issues.append(f"R11.4 violation: inference on '{title}' must include all 5 links (evidence, cultural_meaning, interpretation, design_bearing, rests_on/would_change_if).")
+
                 if dbear and not dbear.endswith("?"):
                     issues.append(f"R12.7 violation: design_bearing on '{title}' must end with '?'.")
+
+                stances = [st for st in (inf.get("stances") or []) if isinstance(st, dict)]
+                if stances:
+                    if len(stances) < 2:
+                        issues.append(f"R12.1 violation: '{title}' must provide at least 2 stances when stances are present.")
+                    if all(str(st.get("kind") or "").strip().lower() == "continue" for st in stances):
+                        issues.append(f"R12.2 violation: '{title}' stances cannot all be 'Continue'.")
+
                 text_to_scan = " ".join([
                     inf.get("interpretation") or "",
                     dbear,
                     " ".join(
                         f"{st.get('description', '')} {st.get('engages_with', '')} {st.get('sets_aside', '')}"
-                        for st in (inf.get("stances") or []) if isinstance(st, dict)
+                        for st in stances
                     ),
                 ])
                 if forbidden_rx.search(text_to_scan):
@@ -675,7 +719,7 @@ CARDS OUTPUT ({len(cards_out)} cards):
 
             retry_feedback = feedback or "; ".join(issues)
 
-        # Preserve architect-created manual cards (run_id is None); only supersede prior AI-generated cards
+        # Preserve architect-created manual cards (run_id is None) and architect-edited AI cards (R14.10)
         prior_cards = (
             self.db.query(ContextCard)
             .filter(
@@ -688,7 +732,12 @@ CARDS OUTPUT ({len(cards_out)} cards):
         next_version = max([c.version for c in prior_cards], default=0) + 1
         preserved_titles = set()
         for pc in prior_cards:
-            if pc.run_id is None:
+            is_architect_preserved = (
+                pc.run_id is None
+                or "architect_edited" in (pc.tags or [])
+                or bool(pc.architect_notes)
+            )
+            if is_architect_preserved:
                 preserved_titles.add((pc.title or "").strip().lower())
             else:
                 pc.is_deleted = True
@@ -727,11 +776,24 @@ CARDS OUTPUT ({len(cards_out)} cards):
             card_insights[title] = {
                 "card_type": item.get("card_type"),
                 "relevance": item.get("relevance"),
+                "discovery_score": item.get("discovery_score"),
                 "research_question": item.get("research_question"),
                 "cultural_meaning": item.get("cultural_meaning"),
                 "inference": inf_obj,
                 "bears_on": item.get("bears_on"),
                 "divergence": item.get("divergence"),
+                "sources_meta": [
+                    {
+                        "url": s.get("url"),
+                        "lane": s.get("lane"),
+                        "language": s.get("language"),
+                        "origin": s.get("origin"),
+                        "locator": s.get("locator"),
+                        "period_discussed": s.get("period_discussed"),
+                        "claim_supported": s.get("claim_supported") or s.get("supported_claim"),
+                    }
+                    for s in (item.get("sources") or []) if isinstance(s, dict)
+                ],
             }
 
             aspect_key = (item.get("aspect_key") or "place_identity").strip()
@@ -806,6 +868,7 @@ CARDS OUTPUT ({len(cards_out)} cards):
             "coverage_limits": (best_output or {}).get("coverage_limits") or {},
             "precedents": (best_output or {}).get("precedents") or [],
             "reading_path": (best_output or {}).get("reading_path") or [],
+            "research_ledger": (best_output or {}).get("research_ledger") or [],
             "card_insights": card_insights,
         }
         run.limitations = (best_output or {}).get("limitations") or []
@@ -946,6 +1009,10 @@ CARDS OUTPUT ({len(cards_out)} cards):
         card.research_register = accepted_mod.get("research_register") or card.research_register
         card.confidence = accepted_mod.get("confidence") or card.confidence
         card.version = (card.version or 1) + 1
+        existing_tags = list(card.tags or [])
+        if "architect_edited" not in existing_tags:
+            existing_tags.append("architect_edited")
+        card.tags = existing_tags
 
         if accepted_mod.get("updated_sources"):
             self.db.query(ContextSource).filter(ContextSource.card_id == card.id).delete()

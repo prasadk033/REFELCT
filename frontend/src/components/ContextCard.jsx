@@ -303,24 +303,45 @@ export default function ContextCard({
               gap: '6px',
             }}
           >
-            {(card.sources || []).map((src, sIdx) => (
-              <div key={src.id || sIdx} style={{ fontSize: '11px', lineHeight: 1.4, color: 'var(--text-main, #334155)' }}>
-                <div style={{ fontWeight: 600 }}>
-                  {src.url ? (
-                    <a href={src.url} target="_blank" rel="noreferrer" style={{ color: '#4f46e5', textDecoration: 'underline' }}>
-                      {src.title || src.url}
-                    </a>
-                  ) : (
-                    <span>{src.title || 'Source'}</span>
+            {(card.sources || []).map((src, sIdx) => {
+              const sMeta = (v3?.sources_meta || []).find(m => m?.url && m.url === src.url) || (v3?.sources_meta || [])[sIdx] || {};
+              const laneVal = src.lane ?? sMeta.lane;
+              const langVal = src.language || sMeta.language;
+              const claimVal = src.supported_claim || sMeta.claim_supported;
+              return (
+                <div key={src.id || sIdx} style={{ fontSize: '11px', lineHeight: 1.4, color: 'var(--text-main, #334155)' }}>
+                  <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                    {src.url ? (
+                      <a href={src.url} target="_blank" rel="noreferrer" style={{ color: '#4f46e5', textDecoration: 'underline' }}>
+                        {src.title || src.url}
+                      </a>
+                    ) : (
+                      <span>{src.title || 'Source'}</span>
+                    )}
+                    {laneVal != null && (
+                      <span style={{ fontSize: '9.5px', fontWeight: 700, padding: '1px 5px', borderRadius: '999px', background: '#e0e7ff', color: '#3730a3' }}>
+                        Lane {laneVal}
+                      </span>
+                    )}
+                    {langVal && (
+                      <span style={{ fontSize: '9.5px', fontWeight: 700, padding: '1px 5px', borderRadius: '999px', background: '#f1f5f9', color: '#334155' }}>
+                        {String(langVal).toUpperCase()}
+                      </span>
+                    )}
+                  </div>
+                  {(src.author_or_org || src.published_date) && (
+                    <div style={{ color: 'var(--text-muted, #64748b)', fontSize: '10.5px' }}>
+                      {[src.author_or_org, src.published_date].filter(Boolean).join(' · ')}
+                    </div>
+                  )}
+                  {claimVal && (
+                    <div style={{ color: '#475569', fontSize: '10.5px', marginTop: '1px' }}>
+                      Supports: {claimVal}
+                    </div>
                   )}
                 </div>
-                {(src.author_or_org || src.published_date) && (
-                  <div style={{ color: 'var(--text-muted, #64748b)', fontSize: '10.5px' }}>
-                    {[src.author_or_org, src.published_date].filter(Boolean).join(' · ')}
-                  </div>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
 
@@ -358,14 +379,24 @@ export default function ContextCard({
                   gap: '6px',
                 }}
               >
-                {(v3?.inference?.design_bearing || v3?.bears_on) && (
+                {v3?.inference?.evidence && (
                   <div>
-                    <strong>Design Bearing:</strong> {v3?.inference?.design_bearing || v3?.bears_on}
+                    <strong>1. Evidence:</strong> {v3.inference.evidence}
+                  </div>
+                )}
+                {(v3?.cultural_meaning || v3?.inference?.cultural_meaning) && (
+                  <div>
+                    <strong>2. Cultural Meaning:</strong> {v3?.cultural_meaning || v3?.inference?.cultural_meaning}
                   </div>
                 )}
                 {v3?.inference?.interpretation && (
                   <div>
-                    <strong>Interpretation:</strong> {v3.inference.interpretation}
+                    <strong>3. Interpretation:</strong> {v3.inference.interpretation}
+                  </div>
+                )}
+                {(v3?.inference?.design_bearing || v3?.bears_on) && (
+                  <div>
+                    <strong>4. Design Bearing:</strong> {v3?.inference?.design_bearing || v3?.bears_on}
                   </div>
                 )}
                 {(v3?.inference?.stances || []).length > 0 && (
@@ -373,14 +404,36 @@ export default function ContextCard({
                     <strong>Stances (Unranked):</strong>
                     {v3.inference.stances.map((st, idx) => (
                       <div key={idx} style={{ paddingLeft: '8px', borderLeft: '2px solid #c4b5fd' }}>
-                        <strong>{st.kind}:</strong> {st.description}
+                        <div><strong>{st.kind}:</strong> {st.description}</div>
+                        {(st.engages_with || st.sets_aside) && (
+                          <div style={{ fontSize: '10.5px', color: '#581c87' }}>
+                            {st.engages_with ? `Engages: ${st.engages_with}` : ''}
+                            {st.engages_with && st.sets_aside ? ' · ' : ''}
+                            {st.sets_aside ? `Sets aside: ${st.sets_aside}` : ''}
+                          </div>
+                        )}
+                        {st.reception && (
+                          <div style={{ fontSize: '10.5px', color: '#6b21a8' }}>
+                            Reception: {st.reception}
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>
                 )}
-                {v3?.inference?.would_change_if && (
+                {(v3?.inference?.rests_on || v3?.inference?.would_change_if) && (
                   <div style={{ color: '#6b21a8', fontSize: '11px' }}>
-                    <strong>Would change if:</strong> {v3.inference.would_change_if}
+                    {v3?.inference?.rests_on && (
+                      <div><strong>5. Rests on:</strong> {v3.inference.rests_on}</div>
+                    )}
+                    {v3?.inference?.would_change_if && (
+                      <div><strong>Would change if:</strong> {v3.inference.would_change_if}</div>
+                    )}
+                  </div>
+                )}
+                {v3?.divergence && (
+                  <div style={{ color: '#7c2d12', fontSize: '11px' }}>
+                    <strong>Divergence:</strong> {v3.divergence}
                   </div>
                 )}
               </div>

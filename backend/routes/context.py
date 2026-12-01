@@ -153,6 +153,8 @@ def get_project_context(
                 "coverage_limits": run_summary.get("coverage_limits") or {},
                 "precedents": run_summary.get("precedents") or [],
                 "reading_path": run_summary.get("reading_path") or [],
+                "conflicts": run_summary.get("conflicts") or [],
+                "research_ledger": run_summary.get("research_ledger") or [],
             },
             "created_at": latest_run.created_at.isoformat() if latest_run.created_at else None,
         } if latest_run else None,
@@ -408,6 +410,10 @@ def add_context_card_note(
         "created_at": utc_now().isoformat(),
     })
     card.architect_notes = notes
+    existing_tags = list(card.tags or [])
+    if "architect_edited" not in existing_tags:
+        existing_tags.append("architect_edited")
+    card.tags = existing_tags
     db.commit()
     db.refresh(card)
     return _serialize_card(card)

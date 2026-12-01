@@ -755,8 +755,17 @@ export default function ContextPage() {
               </div>
             )}
 
-            {/* Rulebook v3: Reading Path & Research Plan Summary */}
-            {((latestRun?.v3_data?.reading_path || []).length > 0 || (latestRun?.v3_data?.research_plan || []).length > 0) && (
+            {/* Rulebook v3: Reading Path, Research Plan, Vocabulary, Coverage, Precedents & Place Notes */}
+            {(
+              (latestRun?.v3_data?.reading_path || []).length > 0 ||
+              (latestRun?.v3_data?.research_plan || []).length > 0 ||
+              (latestRun?.v3_data?.vocabulary || []).length > 0 ||
+              (latestRun?.v3_data?.precedents || []).length > 0 ||
+              (latestRun?.v3_data?.conflicts || []).length > 0 ||
+              Boolean(latestRun?.v3_data?.note_on_place) ||
+              (latestRun?.v3_data?.perspective_coverage?.covered || []).length > 0 ||
+              (latestRun?.v3_data?.perspective_coverage?.missing || []).length > 0
+            ) && (
               <details
                 className="pov-box"
                 style={{
@@ -768,9 +777,25 @@ export default function ContextPage() {
                 }}
               >
                 <summary style={{ cursor: 'pointer', fontWeight: 700, color: '#4c1d95' }}>
-                  📚 Reading Path ({(latestRun.v3_data.reading_path || []).length}) &amp; Research Plan ({(latestRun.v3_data.research_plan || []).length} Questions)
+                  📚 Rulebook v3 Dossier · Reading Path ({(latestRun.v3_data.reading_path || []).length}) · Research Plan ({(latestRun.v3_data.research_plan || []).length}) · Vocabulary ({(latestRun.v3_data.vocabulary || []).length}) · Precedents ({(latestRun.v3_data.precedents || []).length})
                 </summary>
-                <div style={{ marginTop: '12px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                <div style={{ marginTop: '12px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                  {latestRun.v3_data.note_on_place && (
+                    <div style={{ padding: '8px 10px', borderRadius: '8px', background: '#f5f3ff', border: '1px solid #ddd6fe', fontSize: '12px', color: '#3b0764' }}>
+                      <strong>Note on Place:</strong> {latestRun.v3_data.note_on_place}
+                    </div>
+                  )}
+
+                  {(latestRun.v3_data.coverage_limits && Object.keys(latestRun.v3_data.coverage_limits).length > 0) && (
+                    <div style={{ fontSize: '11.5px', color: '#475569', display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                      <strong>Coverage Limits:</strong>
+                      <span>Web Access: {latestRun.v3_data.coverage_limits.web_access === false ? 'Unavailable' : 'Available'}</span>
+                      <span>· Local Language: {latestRun.v3_data.coverage_limits.local_language === false ? 'Limited' : 'Searched'}</span>
+                      {latestRun.v3_data.coverage_limits.budget_exhausted && <span>· Budget Exhausted</span>}
+                      {latestRun.v3_data.coverage_limits.notes && <span>· {latestRun.v3_data.coverage_limits.notes}</span>}
+                    </div>
+                  )}
+
                   {(latestRun.v3_data.reading_path || []).length > 0 && (
                     <div>
                       <strong style={{ display: 'block', marginBottom: '6px', color: '#0f172a' }}>Recommended Reading Path</strong>
@@ -784,11 +809,13 @@ export default function ContextPage() {
                               {[rp.year, rp.language, rp.lane ? `Lane ${rp.lane}` : null].filter(Boolean).join(' · ')}
                             </span>
                             {rp.lens && <div style={{ fontSize: '11.5px', color: '#334155', marginTop: '2px' }}>{rp.lens}</div>}
+                            {rp.bears_on && <div style={{ fontSize: '11px', color: '#5b21b6', marginTop: '2px' }}>Bears on: {rp.bears_on}</div>}
                           </div>
                         ))}
                       </div>
                     </div>
                   )}
+
                   {(latestRun.v3_data.research_plan || []).length > 0 && (
                     <div>
                       <strong style={{ display: 'block', marginBottom: '6px', color: '#0f172a' }}>Research Plan</strong>
@@ -796,6 +823,72 @@ export default function ContextPage() {
                         {latestRun.v3_data.research_plan.map((q, qIdx) => (
                           <div key={q.id || qIdx} style={{ fontSize: '11.5px', color: '#334155' }}>
                             <strong>{q.id}</strong> [{q.priority} · Track {q.track} · {q.status}]: {q.question}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {(latestRun.v3_data.vocabulary || []).length > 0 && (
+                    <div>
+                      <strong style={{ display: 'block', marginBottom: '6px', color: '#0f172a' }}>Local Vocabulary</strong>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: '8px' }}>
+                        {latestRun.v3_data.vocabulary.map((v, vIdx) => (
+                          <div key={vIdx} style={{ padding: '7px 10px', borderRadius: '8px', background: 'var(--bg-subtle, #f8fafc)', border: '1px solid var(--border-color, #e2e8f0)', fontSize: '11.5px' }}>
+                            <div style={{ fontWeight: 700, color: '#0f172a' }}>
+                              {v.term_local} {(v.romanised || []).length > 0 ? `(${v.romanised.join(', ')})` : ''}
+                            </div>
+                            <div style={{ color: '#475569' }}>{v.gloss}</div>
+                            {v.source_url && (
+                              <a href={v.source_url} target="_blank" rel="noreferrer" style={{ fontSize: '10.5px', color: '#4f46e5', textDecoration: 'underline' }}>
+                                Source
+                              </a>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {((latestRun.v3_data.perspective_coverage?.covered || []).length > 0 || (latestRun.v3_data.perspective_coverage?.missing || []).length > 0) && (
+                    <div>
+                      <strong style={{ display: 'block', marginBottom: '6px', color: '#0f172a' }}>Perspective Coverage Matrix</strong>
+                      <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                        {(latestRun.v3_data.perspective_coverage?.covered || []).map((p, i) => (
+                          <span key={`cov-${i}`} style={{ fontSize: '11px', padding: '2px 8px', borderRadius: '999px', background: '#dcfce7', color: '#166534', fontWeight: 600 }}>
+                            ✓ {p}
+                          </span>
+                        ))}
+                        {(latestRun.v3_data.perspective_coverage?.missing || []).map((p, i) => (
+                          <span key={`mis-${i}`} style={{ fontSize: '11px', padding: '2px 8px', borderRadius: '999px', background: '#fef3c7', color: '#92400e', fontWeight: 600 }}>
+                            Missing: {p}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {(latestRun.v3_data.precedents || []).length > 0 && (
+                    <div>
+                      <strong style={{ display: 'block', marginBottom: '6px', color: '#0f172a' }}>Comparable Precedents &amp; Reception</strong>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                        {latestRun.v3_data.precedents.map((pr, pIdx) => (
+                          <div key={pIdx} style={{ padding: '8px 10px', borderRadius: '8px', background: 'var(--bg-subtle, #f8fafc)', border: '1px solid var(--border-color, #e2e8f0)', fontSize: '11.5px' }}>
+                            <strong>{pr.name}</strong>{pr.year ? ` (${pr.year})` : ''}
+                            {pr.reception && <div style={{ color: '#334155', marginTop: '2px' }}>{pr.reception}</div>}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {(latestRun.v3_data.conflicts || []).length > 0 && (
+                    <div>
+                      <strong style={{ display: 'block', marginBottom: '6px', color: '#0f172a' }}>Recorded Counter-Readings &amp; Conflicts</strong>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                        {latestRun.v3_data.conflicts.map((cf, cIdx) => (
+                          <div key={cIdx} style={{ padding: '8px 10px', borderRadius: '8px', background: '#fff7ed', border: '1px solid #fed7aa', fontSize: '11.5px', color: '#7c2d12' }}>
+                            {typeof cf === 'string' ? cf : (cf.summary || cf.topic || JSON.stringify(cf))}
                           </div>
                         ))}
                       </div>
