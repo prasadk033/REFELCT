@@ -121,6 +121,16 @@ def get_project_context(
         .first()
     )
 
+    run_summary = (latest_run.project_context_summary or {}) if latest_run else {}
+    card_insights = run_summary.get("card_insights") or {}
+
+    serialized_cards = []
+    for c in cards:
+        sc = _serialize_card(c)
+        if c.title in card_insights:
+            sc["v3_insight"] = card_insights[c.title]
+        serialized_cards.append(sc)
+
     return {
         "knowledge_sets": KNOWLEDGE_SETS,
         "active_knowledge_set": knowledge_set_id,
@@ -134,6 +144,16 @@ def get_project_context(
             "evaluation_issues": latest_run.evaluation_issues or [],
             "limitations": latest_run.limitations or [],
             "local_verification_requirements": latest_run.local_verification_requirements or [],
+            "v3_data": {
+                "documentation_level": run_summary.get("documentation_level"),
+                "note_on_place": run_summary.get("note_on_place"),
+                "research_plan": run_summary.get("research_plan") or [],
+                "vocabulary": run_summary.get("vocabulary") or [],
+                "perspective_coverage": run_summary.get("perspective_coverage") or {},
+                "coverage_limits": run_summary.get("coverage_limits") or {},
+                "precedents": run_summary.get("precedents") or [],
+                "reading_path": run_summary.get("reading_path") or [],
+            },
             "created_at": latest_run.created_at.isoformat() if latest_run.created_at else None,
         } if latest_run else None,
         "latest_job": {
@@ -144,7 +164,7 @@ def get_project_context(
             "error": latest_job.error,
             "attempt_count": latest_job.attempt_count,
         } if latest_job else None,
-        "cards": [_serialize_card(c) for c in cards],
+        "cards": serialized_cards,
     }
 
 

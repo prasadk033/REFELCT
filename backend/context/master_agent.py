@@ -414,9 +414,16 @@ LOCATION CLUES (DATA):
                 if t.get("requested_url"):
                     opened_urls.add(str(t["requested_url"]).strip())
 
+        conf_rank = {"LOW": 1, "MEDIUM": 2, "HIGH": 3}
+        forbidden_rx = re.compile(
+            r"\b(should|must|need to|ought to|has to|recommended|best|ideal|optimal|appropriate|inappropriate|respectful|authentic|locals prefer)\b",
+            re.IGNORECASE,
+        )
+
         for idx, c in enumerate(cards_out):
             title = (c.get("title") or "").strip()
             content = (c.get("content") or "").strip()
+            reg = (c.get("research_register") or "DOCUMENTED").upper()
             if not title or not content:
                 issues.append("One or more cards have an empty title or content.")
             if len(title.split()) > 5:
@@ -425,13 +432,40 @@ LOCATION CLUES (DATA):
                 issues.append(f"Card '{title}' exceeds 70-word body limit ({len(content.split())} words).")
             if idx == 0 and "documented" not in content.lower():
                 issues.append("First card must state the place's documentation level (well/partly/thinly documented).")
-            if (c.get("research_register") or "DOCUMENTED") == "DOCUMENTED":
+            if reg == "DOCUMENTED":
                 srcs = c.get("sources") or []
                 urls = [str(s.get("url") or "").strip() for s in srcs if str(s.get("url") or "").strip().startswith("http")]
                 if not urls:
                     issues.append(f"DOCUMENTED card '{title}' lacks a source URL.")
                 elif opened_urls and not any(u in opened_urls for u in urls):
                     issues.append(f"DOCUMENTED card '{title}' cites a URL not opened via deepseek_read_url.")
+
+            # Rulebook v3 checks (R11.8, R11.11, R12.7, R12.9)
+            inf = c.get("inference")
+            if isinstance(inf, dict) and inf:
+                if reg == "UNKNOWN":
+                    issues.append(f"R11.11 violation: UNKNOWN card '{title}' must not carry an inference.")
+                c_conf = conf_rank.get((c.get("confidence") or "MEDIUM").upper(), 2)
+                i_conf = conf_rank.get((inf.get("confidence") or "MEDIUM").upper(), 2)
+                if i_conf > c_conf:
+                    issues.append(f"R11.8 violation: inference confidence exceeds finding confidence on '{title}'.")
+                dbear = (inf.get("design_bearing") or "").strip()
+                if dbear and not dbear.endswith("?"):
+                    issues.append(f"R12.7 violation: design_bearing on '{title}' must end with '?'.")
+                text_to_scan = " ".join([
+                    inf.get("interpretation") or "",
+                    dbear,
+                    " ".join(
+                        f"{st.get('description', '')} {st.get('engages_with', '')} {st.get('sets_aside', '')}"
+                        for st in (inf.get("stances") or []) if isinstance(st, dict)
+                    ),
+                ])
+                if forbidden_rx.search(text_to_scan):
+                    issues.append(f"R12.9 violation: forbidden prescriptive wording in inference/stances on '{title}'.")
+            bears_on = (c.get("bears_on") or "").strip()
+            if bears_on and forbidden_rx.search(bears_on):
+                issues.append(f"R12.9 violation: forbidden prescriptive wording in bears_on on '{title}'.")
+
             norm_t = title.lower()
             if norm_t in seen_titles:
                 issues.append(f"Duplicate card title detected: '{title}'")
@@ -665,6 +699,8 @@ CARDS OUTPUT ({len(cards_out)} cards):
 
         seen_titles = set(preserved_titles)
         unknown_question_types: Dict[str, str] = {}
+        card_insights: Dict[str, Any] = {}
+        inference_questions: List[Dict[str, str]] = []
         for idx, item in enumerate(generated_cards, start=1):
             title = (item.get("title") or "").strip()
             content = (item.get("content") or "").strip()
@@ -677,6 +713,26 @@ CARDS OUTPUT ({len(cards_out)} cards):
             ll_meta = item.get("learn_locally") if isinstance(item.get("learn_locally"), dict) else {}
             if ll_meta.get("question_type"):
                 unknown_question_types[title] = str(ll_meta["question_type"]).strip().lower()
+
+            inf_obj = item.get("inference") if isinstance(item.get("inference"), dict) else None
+            if inf_obj and isinstance(inf_obj.get("question_created"), dict):
+                q_created = inf_obj["question_created"]
+                if q_created.get("text"):
+                    inference_questions.append({
+                        "title": title,
+                        "type": str(q_created.get("type") or "Team").strip(),
+                        "text": str(q_created["text"]).strip(),
+                    })
+
+            card_insights[title] = {
+                "card_type": item.get("card_type"),
+                "relevance": item.get("relevance"),
+                "research_question": item.get("research_question"),
+                "cultural_meaning": item.get("cultural_meaning"),
+                "inference": inf_obj,
+                "bears_on": item.get("bears_on"),
+                "divergence": item.get("divergence"),
+            }
 
             aspect_key = (item.get("aspect_key") or "place_identity").strip()
             if aspect_key not in valid_lenses:
@@ -744,11 +800,18 @@ CARDS OUTPUT ({len(cards_out)} cards):
             "conflicts": (best_output or {}).get("conflicts") or [],
             "image_notes": (best_output or {}).get("image_notes") or [],
             "superseded": (best_output or {}).get("superseded") or [],
+            "research_plan": (best_output or {}).get("research_plan") or [],
+            "vocabulary": (best_output or {}).get("vocabulary") or [],
+            "perspective_coverage": (best_output or {}).get("perspective_coverage") or {},
+            "coverage_limits": (best_output or {}).get("coverage_limits") or {},
+            "precedents": (best_output or {}).get("precedents") or [],
+            "reading_path": (best_output or {}).get("reading_path") or [],
+            "card_insights": card_insights,
         }
         run.limitations = (best_output or {}).get("limitations") or []
         run.local_verification_requirements = (best_output or {}).get("local_verification_requirements") or []
 
-        # Sync UNKNOWN ("Learn Locally") cards into the Questions tab (ProgramQuestion)
+        # Sync UNKNOWN ("Learn Locally") cards & Rulebook v3 inference.question_created into Questions tab
         existing_open_questions = {
             (q.question or "").strip()
             for q in self.db.query(ProgramQuestion)
@@ -771,6 +834,22 @@ CARDS OUTPUT ({len(cards_out)} cards):
                         program_item_id=None,
                         question=q_text,
                         reason=f"Auto-synced from Cultural Context Learn Locally card ({q_kind})",
+                        status="OPEN",
+                    )
+                )
+                existing_open_questions.add(q_text)
+
+        for iq in inference_questions:
+            q_kind = "Site Visit" if "site" in iq["type"].lower() else "Team Research"
+            q_text = f"[Cultural Context · {q_kind} · {iq['title']}] {iq['text']}"
+            if q_text not in existing_open_questions:
+                self.db.add(
+                    ProgramQuestion(
+                        id=str(uuid.uuid4()),
+                        project_id=project_id,
+                        program_item_id=None,
+                        question=q_text,
+                        reason=f"Auto-synced from Cultural Context Rulebook v3 inference ({q_kind})",
                         status="OPEN",
                     )
                 )

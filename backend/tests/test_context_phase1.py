@@ -162,6 +162,64 @@ class TestContextPhase1(unittest.TestCase):
         self.assertTrue(any("5 words" in i for i in issues))
         self.assertTrue(any("lacks a source URL" in i for i in issues))
 
+    def test_rulebook_v3_evaluator_blocks_forbidden_words_and_invalid_inference(self):
+        master = ContextMasterAgent(db=self.db)
+        bad_v3 = {
+            "cards": [
+                {
+                    "aspect_key": "place_identity",
+                    "title": "Yard Pattern",
+                    "content": "Partly documented regional courtyard pattern.",
+                    "research_register": "PATTERN",
+                    "confidence": "MEDIUM",
+                    "inference": {
+                        "interpretation": "The museum should use a central courtyard.",
+                        "design_bearing": "Introduce a courtyard here",
+                        "confidence": "HIGH",
+                        "stances": [{"kind": "Continue", "description": "Ideal authentic layout"}],
+                    },
+                    "sources": [],
+                },
+                {
+                    "aspect_key": "everyday_life",
+                    "title": "Evening Use",
+                    "content": "Ask local shopkeepers.",
+                    "research_register": "UNKNOWN",
+                    "confidence": "LOW",
+                    "inference": {"interpretation": "Cannot infer on unknown"},
+                    "sources": [],
+                },
+            ],
+            "research_trace": [],
+        }
+        decision, issues, _ = master.evaluate_research(bad_v3, {"city": "Hyderabad"}, "Museum")
+        self.assertEqual(decision, "RETRY")
+        self.assertTrue(any("R12.9" in i for i in issues))
+        self.assertTrue(any("R12.7" in i for i in issues))
+        self.assertTrue(any("R11.8" in i for i in issues))
+        self.assertTrue(any("R11.11" in i for i in issues))
+
+    def test_rulebook_v3_confidential_query_scrubbing(self):
+        from context.agents.cultural_context import CulturalContextAgent
+        mock_client = MagicMock()
+        mock_client.chat.side_effect = [
+            {
+                "content": "",
+                "tool_calls": [
+                    {"id": "tc1", "type": "function", "function": {"name": "deepseek_web_search", "arguments": '{"query": "SecretClientCorp museum Gyeongju history"}'}}
+                ],
+                "usage": {},
+            },
+            {"content": '{"cards": [], "limitations": [], "local_verification_requirements": []}', "tool_calls": [], "usage": {}},
+        ]
+        with patch("context.agents.cultural_context.web_search") as mock_search:
+            mock_search.return_value = {"success": True, "results": []}
+            agent = CulturalContextAgent(client=mock_client)
+            agent.run_initial_research({"PROJECT": {"client": "SecretClientCorp", "project_name": "Alpha"}, "LOCATION": {"city": "Gyeongju"}})
+            called_query = mock_search.call_args[0][0]
+            self.assertNotIn("SecretClientCorp", called_query)
+            self.assertIn("Gyeongju", called_query)
+
     def test_manual_architect_cards_preserved_and_unknowns_synced(self):
         from db import ProgramQuestion
         manual_card = ContextCard(

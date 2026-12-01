@@ -32,9 +32,12 @@ export default function ContextCard({
 }) {
   const [expanded, setExpanded] = useState(false)
   const [showSources, setShowSources] = useState(false)
+  const [showInference, setShowInference] = useState(false)
   const reg = REGISTER_STYLES[card.research_register] || REGISTER_STYLES.DOCUMENTED
   const prio = card.priority ? PRIORITY_STYLES[card.priority] : null
   const scaleTag = (card.tags || []).find(t => ['site', 'neighbourhood', 'city', 'region'].includes((t || '').toLowerCase()))
+  const v3 = card.v3_insight || null
+  const hasInference = Boolean(v3?.inference?.design_bearing || v3?.bears_on || (v3?.inference?.stances || []).length > 0)
   const verifiedImages = (card.images || []).filter(img => img.verified || img.is_architect_upload)
   const contentText = (card.content || '').trim()
   const isLong = contentText.length > 170
@@ -127,6 +130,21 @@ export default function ContextCard({
                 }}
               >
                 ⚑ {prio.label}
+              </span>
+            )}
+            {v3?.card_type && (
+              <span
+                style={{
+                  fontSize: '10.5px',
+                  fontWeight: 600,
+                  padding: '2px 8px',
+                  borderRadius: '12px',
+                  background: '#f8fafc',
+                  color: '#475569',
+                  border: '1px solid #e2e8f0',
+                }}
+              >
+                {v3.card_type}{v3.relevance ? ` · ${v3.relevance}` : ''}
               </span>
             )}
           </div>
@@ -303,6 +321,70 @@ export default function ContextCard({
                 )}
               </div>
             ))}
+          </div>
+        )}
+
+        {hasInference && !isSplittingThisCard && (
+          <div style={{ marginTop: '10px' }}>
+            <button
+              type="button"
+              onClick={() => setShowInference(prev => !prev)}
+              style={{
+                background: '#f5f3ff',
+                color: '#5b21b6',
+                border: '1px solid #ddd6fe',
+                borderRadius: '6px',
+                padding: '4px 9px',
+                fontSize: '11px',
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              {showInference ? 'Hide Design Bearing & Stances ⌃' : 'Design Bearing & Stances ⌄'}
+            </button>
+            {showInference && (
+              <div
+                style={{
+                  marginTop: '8px',
+                  padding: '10px 12px',
+                  borderRadius: '8px',
+                  background: '#faf5ff',
+                  border: '1px solid #e9d5ff',
+                  fontSize: '11.5px',
+                  lineHeight: 1.45,
+                  color: '#3b0764',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '6px',
+                }}
+              >
+                {(v3?.inference?.design_bearing || v3?.bears_on) && (
+                  <div>
+                    <strong>Design Bearing:</strong> {v3?.inference?.design_bearing || v3?.bears_on}
+                  </div>
+                )}
+                {v3?.inference?.interpretation && (
+                  <div>
+                    <strong>Interpretation:</strong> {v3.inference.interpretation}
+                  </div>
+                )}
+                {(v3?.inference?.stances || []).length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                    <strong>Stances (Unranked):</strong>
+                    {v3.inference.stances.map((st, idx) => (
+                      <div key={idx} style={{ paddingLeft: '8px', borderLeft: '2px solid #c4b5fd' }}>
+                        <strong>{st.kind}:</strong> {st.description}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {v3?.inference?.would_change_if && (
+                  <div style={{ color: '#6b21a8', fontSize: '11px' }}>
+                    <strong>Would change if:</strong> {v3.inference.would_change_if}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>

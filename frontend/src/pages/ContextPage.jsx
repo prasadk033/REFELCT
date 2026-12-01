@@ -755,6 +755,56 @@ export default function ContextPage() {
               </div>
             )}
 
+            {/* Rulebook v3: Reading Path & Research Plan Summary */}
+            {((latestRun?.v3_data?.reading_path || []).length > 0 || (latestRun?.v3_data?.research_plan || []).length > 0) && (
+              <details
+                className="pov-box"
+                style={{
+                  padding: '10px 16px',
+                  borderRadius: '10px',
+                  border: '1px solid var(--border-color, #e2e8f0)',
+                  marginBottom: '18px',
+                  fontSize: '12.5px',
+                }}
+              >
+                <summary style={{ cursor: 'pointer', fontWeight: 700, color: '#4c1d95' }}>
+                  📚 Reading Path ({(latestRun.v3_data.reading_path || []).length}) &amp; Research Plan ({(latestRun.v3_data.research_plan || []).length} Questions)
+                </summary>
+                <div style={{ marginTop: '12px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                  {(latestRun.v3_data.reading_path || []).length > 0 && (
+                    <div>
+                      <strong style={{ display: 'block', marginBottom: '6px', color: '#0f172a' }}>Recommended Reading Path</strong>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                        {latestRun.v3_data.reading_path.map((rp, rIdx) => (
+                          <div key={rIdx} style={{ padding: '8px 10px', borderRadius: '8px', background: 'var(--bg-subtle, #f8fafc)', border: '1px solid var(--border-color, #e2e8f0)' }}>
+                            <a href={rp.url} target="_blank" rel="noreferrer" style={{ fontWeight: 600, color: '#4f46e5', textDecoration: 'underline' }}>
+                              {rp.title || rp.url}
+                            </a>
+                            <span style={{ marginLeft: '8px', fontSize: '11px', color: '#64748b' }}>
+                              {[rp.year, rp.language, rp.lane ? `Lane ${rp.lane}` : null].filter(Boolean).join(' · ')}
+                            </span>
+                            {rp.lens && <div style={{ fontSize: '11.5px', color: '#334155', marginTop: '2px' }}>{rp.lens}</div>}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {(latestRun.v3_data.research_plan || []).length > 0 && (
+                    <div>
+                      <strong style={{ display: 'block', marginBottom: '6px', color: '#0f172a' }}>Research Plan</strong>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                        {latestRun.v3_data.research_plan.map((q, qIdx) => (
+                          <div key={q.id || qIdx} style={{ fontSize: '11.5px', color: '#334155' }}>
+                            <strong>{q.id}</strong> [{q.priority} · Track {q.track} · {q.status}]: {q.question}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </details>
+            )}
+
             {/* Sub-header: Context Cards (N) + Search + Priority/Register/Scale Filters + Grid/List Toggle */}
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap', marginBottom: '16px' }}>
               <h2 style={{ margin: 0, fontSize: '15.5px', fontWeight: 700, color: '#4c1d95', borderBottom: '2px solid #6d28d9', paddingBottom: '4px' }}>
