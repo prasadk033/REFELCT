@@ -32,20 +32,36 @@ OVERALL_RESEARCH_TIMEOUT_SEC = 360.0
 
 
 def _extract_json_block(raw_text: str) -> Dict[str, Any]:
-    """Safely parse JSON from LLM output, stripping markdown code fences if present."""
+    """Safely parse JSON from LLM output, stripping markdown code fences and repairing minor syntax issues."""
     text = (raw_text or "").strip()
     if "```json" in text:
         text = text.split("```json", 1)[1].split("```", 1)[0].strip()
     elif "```" in text:
         text = text.split("```", 1)[1].split("```", 1)[0].strip()
 
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", text, re.DOTALL)
-        if match:
-            return json.loads(match.group(0))
-        raise ValueError("Cultural Context Agent did not return valid JSON.")
+    candidates = [text]
+    match = re.search(r"\{.*\}", text, re.DOTALL)
+    if match and match.group(0) != text:
+        candidates.append(match.group(0))
+
+    last_exc: Optional[Exception] = None
+    for cand in candidates:
+        for strict_mode in (True, False):
+            try:
+                return json.loads(cand, strict=strict_mode)
+            except json.JSONDecodeError as exc:
+                last_exc = exc
+        # Try removing trailing commas before } or ]
+        cleaned = re.sub(r",\s*([}\]])", r"\1", cand)
+        if cleaned != cand:
+            try:
+                return json.loads(cleaned, strict=False)
+            except json.JSONDecodeError as exc:
+                last_exc = exc
+
+    if last_exc is not None:
+        raise ValueError(f"Cultural Context Agent returned invalid JSON: {last_exc}") from last_exc
+    raise ValueError("Cultural Context Agent did not return valid JSON.")
 
 
 class CulturalContextAgent(BaseKnowledgeSetAgent):
@@ -240,9 +256,40 @@ class CulturalContextAgent(BaseKnowledgeSetAgent):
         final_content = (final_resp.get("content") or "").strip()
         try:
             return _extract_json_block(final_content), research_trace, final_resp
-        except ValueError:
-            logger.error(f"[CulturalAgent] Final synthesis returned invalid JSON (len={len(final_content)}, preview={final_content[:300]!r})")
-            raise
+        except ValueError as first_err:
+            logger.warning(
+                f"[CulturalAgent] Final synthesis returned invalid JSON ({first_err}); "
+                f"len={len(final_content)}; attempting one JSON-repair synthesis turn."
+            )
+            repair_messages = list(messages) + [
+                {"role": "assistant", "content": final_content[:12000]},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Your previous JSON output failed to parse ({first_err}). "
+                        "Re-output ONLY a single valid JSON object matching the schema. "
+                        "Escape all inner double quotes properly, avoid trailing commas, and keep prose concise "
+                        "(<= 20 cards) so the complete JSON fits cleanly without truncation."
+                    ),
+                },
+            ]
+            repair_resp = self.client.chat(
+                messages=repair_messages,
+                tools=None,
+                temperature=0.1,
+                max_tokens=max_tokens,
+                thinking=False,
+                response_format={"type": "json_object"},
+            )
+            repair_content = (repair_resp.get("content") or "").strip()
+            try:
+                return _extract_json_block(repair_content), research_trace, repair_resp
+            except ValueError:
+                logger.error(
+                    f"[CulturalAgent] JSON-repair synthesis also returned invalid JSON "
+                    f"(len={len(repair_content)}, preview={repair_content[:300]!r})"
+                )
+                raise
 
     def run_initial_research(self, research_package: Dict[str, Any], retry_feedback: str = "") -> Dict[str, Any]:
         """MODE A — INITIAL_RESEARCH: Produce dynamic, project-aware Context Cards across 8 aspect lenses."""

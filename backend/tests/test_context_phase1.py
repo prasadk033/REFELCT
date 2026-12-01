@@ -831,6 +831,30 @@ class RulebookV3ClosureAndR16Tests(unittest.TestCase):
         self.assertEqual(len(res["conflicts"]), 1)
         self.assertEqual(res["research_ledger"][1]["language"], "ko")
 
+    def test_malformed_final_json_triggers_automatic_repair_turn(self):
+        import json
+        mock_client = MagicMock()
+        mock_client.chat.side_effect = [
+            # Round 1 returns malformed JSON (simulating line 490 Expecting ',' delimiter)
+            {"content": '{"cards": [{"title": "Broken" "content": "missing comma"}]}', "tool_calls": [], "usage": {}},
+            # Forced final synthesis also returns malformed JSON
+            {"content": '{"cards": [{"title": "Broken" "content": "missing comma"}]}', "tool_calls": [], "usage": {}},
+            # Automatic JSON-repair turn succeeds cleanly
+            {
+                "content": json.dumps({
+                    "documentation_level": "PARTLY_DOCUMENTED",
+                    "cards": [{"title": "Recovered Card", "content": "Partly documented local finding recovered cleanly."}],
+                }),
+                "tool_calls": [],
+                "usage": {},
+            },
+        ]
+        agent = CulturalContextAgent(client=mock_client)
+        res = agent.run_initial_research({"LOCATION": {"city": "Hyderabad"}})
+        self.assertEqual(len(res["cards"]), 1)
+        self.assertEqual(res["cards"][0]["title"], "Recovered Card")
+        self.assertEqual(mock_client.chat.call_count, 3)
+
 
 if __name__ == "__main__":
     unittest.main()
