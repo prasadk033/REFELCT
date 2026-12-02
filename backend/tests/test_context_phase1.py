@@ -883,6 +883,17 @@ class RulebookV3ClosureAndR16Tests(unittest.TestCase):
         self.assertEqual(updated.title, "Constructed in 1973")
         self.assertIn("1973", updated.content)
 
+    def test_admin_health_reports_osm_site_analysis_status(self):
+        from routes.admin import get_system_health
+        from db import User
+
+        admin = User(id="adm-1", email="admin@example.com", name="Admin")
+        with patch("urllib.request.urlopen", side_effect=TimeoutError("Read timed out")):
+            res = get_system_health(admin=admin, db=self.db)
+        self.assertIn("osm_site_analysis", res["services"])
+        self.assertFalse(res["services"]["osm_site_analysis"]["healthy"])
+        self.assertEqual(res["services"]["osm_site_analysis"]["status"], "unavailable")
+
 
 if __name__ == "__main__":
     unittest.main()

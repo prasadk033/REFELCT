@@ -2631,7 +2631,7 @@ export default function AdminPage() {
                   }}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '10px' }}>
                       <span style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
-                        {key.replace('_', ' ')}
+                        {key.replace(/_/g, ' ')}
                       </span>
                       <span style={{
                         display: 'inline-flex',

@@ -1140,6 +1140,68 @@ def get_system_health(
             "message": f"Storage warning: {str(e)[:100]}"
         }
 
+    # 6. OSM / Overpass Site Analysis
+    try:
+        import urllib.request
+        from urllib.parse import urlparse
+        from concurrent.futures import ThreadPoolExecutor
+
+        configured_ep = (config.OSM_OVERPASS_URL or "https://overpass-api.de/api/interpreter").strip()
+        raw_endpoints = [
+            configured_ep,
+            "https://lz4.overpass-api.de/api/interpreter",
+            "https://z.overpass-api.de/api/interpreter",
+            "https://overpass.private.coffee/api/interpreter",
+            "https://overpass.kumi.systems/api/interpreter",
+        ]
+        status_urls = []
+        seen_hosts = set()
+        for ep in raw_endpoints:
+            parsed = urlparse(ep)
+            if parsed.scheme and parsed.netloc and parsed.netloc not in seen_hosts:
+                seen_hosts.add(parsed.netloc)
+                status_urls.append((parsed.netloc, f"{parsed.scheme}://{parsed.netloc}/api/status"))
+
+        def _ping_osm(item):
+            host, url = item
+            t0 = time.perf_counter()
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "REFLECT-HealthCheck/1.0"})
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    if 200 <= resp.status < 300:
+                        return (host, int((time.perf_counter() - t0) * 1000))
+            except Exception:
+                pass
+            return (host, None)
+
+        with ThreadPoolExecutor(max_workers=len(status_urls)) as pool:
+            osm_results = list(pool.map(_ping_osm, status_urls))
+
+        up_mirrors = [(h, ms) for h, ms in osm_results if ms is not None]
+        if up_mirrors:
+            fastest_ms = min(ms for _, ms in up_mirrors)
+            names = ", ".join(h for h, _ in up_mirrors[:2])
+            services["osm_site_analysis"] = {
+                "status": "operational" if len(up_mirrors) >= 2 else "degraded",
+                "healthy": True,
+                "latency_ms": fastest_ms,
+                "message": f"Overpass API reachable ({len(up_mirrors)}/{len(status_urls)} mirrors up: {names}).",
+            }
+        else:
+            services["osm_site_analysis"] = {
+                "status": "unavailable",
+                "healthy": False,
+                "latency_ms": None,
+                "message": f"All {len(status_urls)} Overpass API mirrors timed out or unreachable; Site Analysis cannot fetch map data.",
+            }
+    except Exception as e:
+        services["osm_site_analysis"] = {
+            "status": "unavailable",
+            "healthy": False,
+            "latency_ms": None,
+            "message": f"OSM health check error: {str(e)[:100]}",
+        }
+
     overall_healthy = all(s.get("healthy", False) for s in services.values())
 
     return {
