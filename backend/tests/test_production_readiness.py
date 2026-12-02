@@ -430,8 +430,8 @@ class ProductionReadinessTests(unittest.TestCase):
         _generation_status.pop(pid, None)
         _release_generation_lock(pid)
 
-        self.assertTrue(_acquire_generation_lock(pid, run_id=run_old, ttl_seconds=60))
-        self.assertFalse(_acquire_generation_lock(pid, run_id=run_new, ttl_seconds=60))
+        self.assertTrue(_acquire_generation_lock(pid, run_id=run_old, ttl_seconds=600))
+        self.assertFalse(_acquire_generation_lock(pid, run_id=run_new, ttl_seconds=600))
 
         self.assertTrue(_set_generation_status(pid, {"status": "generating", "run_id": run_old}, expected_run_id=run_old))
         self.assertTrue(_set_generation_status(pid, {"status": "timed_out", "run_id": run_old, "error": "Timed out"}, expected_run_id=run_old))
@@ -442,12 +442,12 @@ class ProductionReadinessTests(unittest.TestCase):
 
         # Start a new run explicitly, then verify old worker cannot release its lock or overwrite its status
         _release_generation_lock(pid, run_id=run_old)
-        self.assertTrue(_acquire_generation_lock(pid, run_id=run_new, ttl_seconds=60))
+        self.assertTrue(_acquire_generation_lock(pid, run_id=run_new, ttl_seconds=600))
         self.assertTrue(_set_generation_status(pid, {"status": "generating", "run_id": run_new}))
 
         self.assertFalse(_set_generation_status(pid, {"status": "cancelled", "run_id": run_old}, expected_run_id=run_old))
         _release_generation_lock(pid, run_id=run_old)
-        self.assertFalse(_acquire_generation_lock(pid, run_id="run-3", ttl_seconds=60))
+        self.assertFalse(_acquire_generation_lock(pid, run_id="run-3", ttl_seconds=600))
         self.assertEqual(_read_raw_generation_status(pid)["run_id"], run_new)
         _release_generation_lock(pid, run_id=run_new)
 

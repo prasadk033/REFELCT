@@ -13,7 +13,7 @@ from typing import Dict, Any, List, Optional, Tuple
 from llm.provider import get_deepseek_client, DeepSeekClient
 from context.agents import BaseKnowledgeSetAgent
 from context.prompts.cultural_context import CULTURAL_CONTEXT_SYSTEM_PROMPT
-from context.registry import get_knowledge_set
+from context.registry import get_knowledge_set, CULTURAL_ASPECT_LENSES
 from context.search_service import (
     DEEPSEEK_WEB_TOOLS,
     web_search,
@@ -64,6 +64,174 @@ def _extract_json_block(raw_text: str) -> Dict[str, Any]:
     raise ValueError("Cultural Context Agent did not return valid JSON.")
 
 
+def _balance_truncated_json(text: str) -> str:
+    """Close any unclosed strings, arrays, and objects on a truncated JSON stream."""
+    stack: List[str] = []
+    in_string = False
+    escape = False
+    for ch in text:
+        if escape:
+            escape = False
+            continue
+        if ch == "\\" and in_string:
+            escape = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if ch == "{":
+            stack.append("}")
+        elif ch == "[":
+            stack.append("]")
+        elif ch in ("}", "]") and stack and stack[-1] == ch:
+            stack.pop()
+    res = text.rstrip()
+    if in_string:
+        res += '"'
+    res = re.sub(r",\s*$", "", res)
+    if stack:
+        res += "".join(reversed(stack))
+    return res
+
+
+def _recover_large_json(raw_text: str) -> Optional[Dict[str, Any]]:
+    """
+    Deterministically recover large (>5KB) LLM JSON outputs with minor syntax defects
+    (missing commas, unescaped inner quotes, or truncated tails) without losing cards.
+    """
+    text = (raw_text or "").strip()
+    if "```json" in text:
+        text = text.split("```json", 1)[1].split("```", 1)[0].strip()
+    elif "```" in text:
+        text = text.split("```", 1)[1].split("```", 1)[0].strip()
+    start = text.find("{")
+    if start == -1:
+        return None
+    cand = re.sub(r",\s*([}\]])", r"\1", text[start:])
+
+    for _ in range(15):
+        try:
+            parsed = json.loads(cand, strict=False)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError as exc:
+            pos = exc.pos
+            msg = exc.msg
+            if "Expecting ',' delimiter" in msg and 0 <= pos < len(cand):
+                next_ch = cand[pos]
+                if next_ch in ('"', "{", "["):
+                    cand = cand[:pos] + "," + cand[pos:]
+                    continue
+                # Unescaped inner quote earlier on the line/string
+                q_pos = cand.rfind('"', max(0, pos - 400), pos)
+                if q_pos > 0 and cand[q_pos - 1] != "\\":
+                    cand = cand[:q_pos] + '\\"' + cand[q_pos + 1:]
+                    continue
+            # Truncation recovery: trim back to last complete object/array boundary and close brackets
+            cut = max(cand.rfind("}", 0, max(1, pos)), cand.rfind("]", 0, max(1, pos)))
+            if cut > 0:
+                healed = _balance_truncated_json(cand[: cut + 1])
+                try:
+                    parsed = json.loads(healed, strict=False)
+                    if isinstance(parsed, dict):
+                        return parsed
+                except json.JSONDecodeError:
+                    pass
+            break
+    return None
+
+
+VALID_ASPECT_KEYS = {a["key"] for a in CULTURAL_ASPECT_LENSES}
+VALID_REGISTERS = {"DOCUMENTED", "PATTERN", "UNKNOWN"}
+
+
+def _redact_confidential_text(text: str, confidential_terms: Tuple[str, ...]) -> str:
+    """Redact confidential project/client terms before logging diagnostic snippets."""
+    redacted = text
+    for term in confidential_terms:
+        if term and len(term) >= 3:
+            redacted = re.sub(re.escape(term), "[REDACTED]", redacted, flags=re.IGNORECASE)
+    return redacted
+
+
+def _extract_error_pos(err: Exception) -> Optional[int]:
+    """Extract character offset from JSONDecodeError or its wrapped ValueError."""
+    cause = getattr(err, "__cause__", None)
+    if isinstance(cause, json.JSONDecodeError):
+        return cause.pos
+    if isinstance(err, json.JSONDecodeError):
+        return err.pos
+    m = re.search(r"\(char\s+(\d+)\)", str(err))
+    return int(m.group(1)) if m else None
+
+
+def _validate_recovered_cards(
+    cards: Any,
+    valid_aspect_keys: Optional[set] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Validate recovered cards against the Cultural Context card schema.
+    Returns (valid_cards, recovery_report) and never silently drops invalid cards.
+    """
+    allowed_aspects = valid_aspect_keys or VALID_ASPECT_KEYS
+    if not isinstance(cards, list) or len(cards) == 0:
+        raise ValueError("JSON recovery failed: 'cards' is missing or empty.")
+
+    valid_cards: List[Dict[str, Any]] = []
+    rejected_cards: List[Dict[str, Any]] = []
+
+    for idx, card in enumerate(cards):
+        is_trailing = idx == len(cards) - 1
+        reason = None
+        if not isinstance(card, dict):
+            reason = f"Card must be an object, got {type(card).__name__}"
+        elif not isinstance(card.get("title"), str) or not card["title"].strip():
+            reason = "Missing or empty 'title'"
+        elif not isinstance(card.get("content"), str) or not card["content"].strip():
+            reason = "Missing or empty 'content'"
+        elif not isinstance(card.get("aspect_key"), str) or card["aspect_key"] not in allowed_aspects:
+            reason = f"Invalid 'aspect_key': {card.get('aspect_key')!r}"
+        elif card.get("research_register") not in VALID_REGISTERS:
+            reason = f"Invalid 'research_register': {card.get('research_register')!r}"
+        elif card.get("sources") is not None and not isinstance(card.get("sources"), list):
+            reason = f"'sources' must be a list, got {type(card.get('sources')).__name__}"
+        elif card.get("research_register") == "DOCUMENTED" and not (
+            isinstance(card.get("sources"), list)
+            and any(isinstance(s, dict) and isinstance(s.get("title"), str) and s["title"].strip() for s in card["sources"])
+        ):
+            reason = "DOCUMENTED card missing valid source with non-empty 'title'"
+        elif card.get("inference") is not None and not isinstance(card.get("inference"), dict):
+            reason = f"'inference' must be an object or null, got {type(card.get('inference')).__name__}"
+
+        if reason:
+            rejected_cards.append({
+                "index": idx,
+                "is_trailing": is_trailing,
+                "reason": reason,
+            })
+        else:
+            valid_cards.append(card)
+
+    if len(valid_cards) == 0:
+        raise ValueError(
+            f"JSON recovery failed: 0 of {len(cards)} cards passed schema validation ({rejected_cards})."
+        )
+    if len(valid_cards) * 2 < len(cards):
+        raise ValueError(
+            f"JSON recovery aborted: too many invalid cards ({len(rejected_cards)}/{len(cards)} rejected: {rejected_cards})."
+        )
+
+    report = {
+        "total_parsed_cards": len(cards),
+        "valid_cards_count": len(valid_cards),
+        "rejected_cards": rejected_cards,
+        "outcome": "partial_recovery" if rejected_cards else "full_recovery",
+    }
+    return valid_cards, report
+
+
 class CulturalContextAgent(BaseKnowledgeSetAgent):
     knowledge_set_id = "cultural_context"
     knowledge_set_name = "Cultural Context"
@@ -71,6 +239,51 @@ class CulturalContextAgent(BaseKnowledgeSetAgent):
     def __init__(self, client: Optional[DeepSeekClient] = None):
         self.client = client or get_deepseek_client()
         self.ks_meta = get_knowledge_set(self.knowledge_set_id)
+        self._last_raw_debug: Optional[Dict[str, Any]] = None
+
+    def _log_json_failure(self, stage: str, raw_text: str, err: Exception, resp: Dict[str, Any]) -> None:
+        """Securely preserve raw LLM response in memory and log redacted error-window diagnostics."""
+        model = resp.get("model")
+        finish_reason = resp.get("finish_reason") or ((resp.get("raw") or {}).get("choices") or [{}])[0].get("finish_reason")
+        usage = resp.get("usage") or {}
+        pos = _extract_error_pos(err)
+        if pos is not None and raw_text:
+            w_start = max(0, pos - 125)
+            w_end = min(len(raw_text), pos + 125)
+            window = _redact_confidential_text(raw_text[w_start:w_end], getattr(self, "_confidential_terms", ()))
+        else:
+            window = _redact_confidential_text(raw_text[:250], getattr(self, "_confidential_terms", ()))
+        self._last_raw_debug = {
+            "stage": stage,
+            "model": model,
+            "finish_reason": finish_reason,
+            "usage": usage,
+            "length": len(raw_text),
+            "error_pos": pos,
+            "raw_content": raw_text,
+        }
+        logger.warning(
+            f"[CulturalAgent] JSON parse failure ({stage}): model={model}, finish_reason={finish_reason}, "
+            f"usage={usage}, len={len(raw_text)}, pos={pos}, window={window!r}"
+        )
+
+    def _finalize_recovered_payload(self, recovered: Optional[Dict[str, Any]], stage: str) -> Optional[Dict[str, Any]]:
+        """Validate recovered cards against schema and report any rejected trailing/invalid cards."""
+        if not recovered or not isinstance(recovered.get("cards"), list):
+            return None
+        valid_cards, report = _validate_recovered_cards(recovered["cards"])
+        recovered["cards"] = valid_cards
+        recovered["_recovery_report"] = report
+        if report["rejected_cards"]:
+            logger.warning(
+                f"[CulturalAgent] {stage} partial recovery: kept {report['valid_cards_count']}/{report['total_parsed_cards']} "
+                f"cards; rejected={report['rejected_cards']}"
+            )
+        else:
+            logger.warning(
+                f"[CulturalAgent] {stage} full recovery: validated all {report['valid_cards_count']} cards."
+            )
+        return recovered
 
     def _execute_tool_call(
         self,
@@ -257,6 +470,14 @@ class CulturalContextAgent(BaseKnowledgeSetAgent):
         try:
             return _extract_json_block(final_content), research_trace, final_resp
         except ValueError as first_err:
+            self._log_json_failure("initial_synthesis", final_content, first_err, final_resp)
+            if len(final_content) > 5000:
+                try:
+                    recovered = self._finalize_recovered_payload(_recover_large_json(final_content), "initial_synthesis")
+                    if recovered:
+                        return recovered, research_trace, final_resp
+                except ValueError as rec_err:
+                    logger.warning(f"[CulturalAgent] Large-JSON recovery rejected initial synthesis: {rec_err}")
             logger.warning(
                 f"[CulturalAgent] Final synthesis returned invalid JSON ({first_err}); "
                 f"len={len(final_content)}; attempting one JSON-repair synthesis turn."
@@ -284,12 +505,23 @@ class CulturalContextAgent(BaseKnowledgeSetAgent):
             repair_content = (repair_resp.get("content") or "").strip()
             try:
                 return _extract_json_block(repair_content), research_trace, repair_resp
-            except ValueError:
+            except ValueError as repair_err:
+                self._log_json_failure("repair_synthesis", repair_content, repair_err, repair_resp)
+                recovered = None
+                for cand_text, stage_name in ((repair_content, "repair_synthesis"), (final_content, "initial_fallback")):
+                    try:
+                        recovered = self._finalize_recovered_payload(_recover_large_json(cand_text), stage_name)
+                        if recovered:
+                            break
+                    except ValueError as rec_err:
+                        logger.warning(f"[CulturalAgent] Recovery validation rejected ({stage_name}): {rec_err}")
+                if recovered:
+                    return recovered, research_trace, repair_resp
                 logger.error(
                     f"[CulturalAgent] JSON-repair synthesis also returned invalid JSON "
-                    f"(len={len(repair_content)}, preview={repair_content[:300]!r})"
+                    f"(len={len(repair_content)}, error={repair_err})"
                 )
-                raise
+                raise repair_err
 
     def run_initial_research(self, research_package: Dict[str, Any], retry_feedback: str = "") -> Dict[str, Any]:
         """MODE A — INITIAL_RESEARCH: Produce dynamic, project-aware Context Cards across 8 aspect lenses."""

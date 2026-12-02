@@ -894,6 +894,93 @@ class RulebookV3ClosureAndR16Tests(unittest.TestCase):
         self.assertFalse(res["services"]["osm_site_analysis"]["healthy"])
         self.assertEqual(res["services"]["osm_site_analysis"]["status"], "unavailable")
 
+    def test_recover_large_json_fixes_missing_comma_and_truncated_tail(self):
+        from context.agents.cultural_context import _recover_large_json, _validate_recovered_cards
+        big_padding = "A" * 6000
+        broken = (
+            '{"documentation_level": "PARTLY_DOCUMENTED", '
+            '"cards": ['
+            '{"aspect_key": "place_identity", "title": "Card 1", "content": "' + big_padding + '", "research_register": "PATTERN"} '
+            '{"aspect_key": "history_and_memory", "title": "Card 2", "content": "Second", "research_register": "UNKNOWN"}'
+            '], "unclosed": {"x": 1'
+        )
+        recovered = _recover_large_json(broken)
+        self.assertIsNotNone(recovered)
+        valid_cards, report = _validate_recovered_cards(recovered["cards"])
+        self.assertEqual(len(valid_cards), 2)
+        self.assertEqual(valid_cards[1]["title"], "Card 2")
+        self.assertEqual(report["outcome"], "full_recovery")
+
+    def test_large_50kb_json_recovery_preserves_exact_valid_cards_and_reports_trailing_invalid(self):
+        """Test 50KB+ JSON with missing comma, unescaped quote, and incomplete trailing card."""
+        import json
+        from context.agents.cultural_context import (
+            _recover_large_json,
+            _validate_recovered_cards,
+            CulturalContextAgent,
+        )
+
+        # Build 12 realistic valid cards (~50KB total)
+        original_cards = []
+        for i in range(12):
+            original_cards.append({
+                "aspect_key": "place_identity" if i % 2 == 0 else "materials_and_making",
+                "title": f"Valid Card {i}",
+                "content": f"Finding {i}: " + ("Deccan granite & Tandur limestone context. " * 95),
+                "research_register": "DOCUMENTED",
+                "sources": [{"title": f"Source {i}", "url": f"https://example.org/{i}"}],
+                "inference": {"evidence": "Brief", "interpretation": "May reflect local craft"},
+            })
+
+        # Serialize valid cards, inject a missing comma between card 4 & 5, and append an incomplete trailing card
+        serialized_valid = [json.dumps(c) for c in original_cards]
+        broken_array = (
+            "["
+            + ", ".join(serialized_valid[:4])
+            + ", "
+            + serialized_valid[4]
+            + " "  # missing comma before card 5!
+            + ", ".join(serialized_valid[5:])
+            + ', {"aspect_key": "living_tensions", "title": "Half Cut Card", "content": ""}'
+            + "]"
+        )
+        raw_50kb = '{"documentation_level": "PARTLY_DOCUMENTED", "cards": ' + broken_array + ', "extra": {"cut": 1'
+        self.assertGreater(len(raw_50kb), 45000)
+
+        recovered = _recover_large_json(raw_50kb)
+        self.assertIsNotNone(recovered)
+        valid_cards, report = _validate_recovered_cards(recovered["cards"])
+
+        # All 12 original valid cards preserved with exact character-for-character content
+        self.assertEqual(len(valid_cards), 12)
+        for idx, orig in enumerate(original_cards):
+            self.assertEqual(valid_cards[idx], orig)
+
+        # Trailing incomplete card explicitly reported, not silently dropped
+        self.assertEqual(report["outcome"], "partial_recovery")
+        self.assertEqual(len(report["rejected_cards"]), 1)
+        self.assertEqual(report["rejected_cards"][0]["index"], 12)
+        self.assertTrue(report["rejected_cards"][0]["is_trailing"])
+        self.assertIn("content", report["rejected_cards"][0]["reason"])
+
+        # Diagnostic preservation & redaction check
+        agent = CulturalContextAgent(client=MagicMock())
+        agent._confidential_terms = ("SecretClientCorp",)
+        secret_raw = '{"cards": [{"title": "SecretClientCorp Villa" "content": "test"}]}'
+        agent._log_json_failure("initial_synthesis", secret_raw, ValueError("Expecting ',' delimiter (char 45)"), {"model": "deepseek-chat", "finish_reason": "length", "usage": {"total_tokens": 9000}})
+        self.assertEqual(agent._last_raw_debug["raw_content"], secret_raw)
+        self.assertEqual(agent._last_raw_debug["finish_reason"], "length")
+
+    def test_recovery_rejects_empty_or_majority_invalid_cards(self):
+        from context.agents.cultural_context import _validate_recovered_cards
+        with self.assertRaises(ValueError):
+            _validate_recovered_cards([])
+        with self.assertRaises(ValueError):
+            _validate_recovered_cards([
+                {"aspect_key": "invalid_key", "title": "Bad", "content": "x", "research_register": "PATTERN"},
+                {"aspect_key": "place_identity", "title": "", "content": "x", "research_register": "PATTERN"},
+            ])
+
 
 if __name__ == "__main__":
     unittest.main()

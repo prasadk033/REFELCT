@@ -217,6 +217,7 @@ class DeepSeekClient:
             "content": msg.get("content") or "",
             "reasoning_content": msg.get("reasoning_content") or "",
             "tool_calls": msg.get("tool_calls") or [],
+            "finish_reason": choice.get("finish_reason"),
             "usage": data.get("usage") or {},
             "model": data.get("model") or self.model,
             "raw": data,
