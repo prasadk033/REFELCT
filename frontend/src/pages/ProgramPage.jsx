@@ -308,12 +308,12 @@ export default function ProgramPage() {
           const rawErr = updatedSum?.generation_status?.error || 'Generation encountered an error'
           setError(`Program synthesis failed: ${rawErr}`)
           showToastMsg('✕ Program synthesis failed')
-        } else if (Date.now() - pollStart > 605000) {
+        } else if (Date.now() - pollStart > 1205000) {
           cleanupPolling()
           setIsGenerating(false)
           setShowGenModal(false)
           resetProgramStatus(projectId).catch(() => {})
-          setError('Program synthesis failed: Generation timed out after 10 minutes. Please click Generate Program to start fresh.')
+          setError('Program synthesis failed: Generation timed out after 20 minutes. Please click Generate Program to start fresh.')
           showToastMsg('✕ Program synthesis timed out')
         }
       } catch (e) {

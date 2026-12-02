@@ -19,6 +19,7 @@ import logging
 import re
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Any, Optional, Set
 
 from llm.provider import LiteLLMGenerator
@@ -898,6 +899,62 @@ class ProgramAgent:
 
         return valid_items, valid_questions, valid_non_relevant, coverage_audit, errors
 
+    def _run_single_chunk_pass(
+        self,
+        pass_idx: int,
+        total_passes: int,
+        project_context: str,
+        chunk_cards: List[Dict[str, Any]],
+        doc_batch: List[Dict[str, Any]],
+        previous_section: str,
+    ) -> Dict[str, Any]:
+        """Run one independent map-reduce pass and validate its extracted items."""
+        source_docs_text = self._format_source_documents(doc_batch)
+        logger.info(
+            f"ProgramAgent: Processing pass {pass_idx + 1}/{total_passes} "
+            f"({len(chunk_cards)} cards, {len(doc_batch)} doc batch(es))"
+        )
+        brief_cards_text = self._format_brief_cards(chunk_cards)
+
+        chunk_user_prompt = (
+            f"{project_context}\n\n"
+            f"PASS {pass_idx + 1} OF {total_passes} SPATIAL IDENTIFICATION:\n"
+            f"Classify all raw document content and Brief Cards in this batch per System Prompt v4.\n\n"
+            f"BRIEF CARDS (Batch):\n{brief_cards_text}\n\n"
+            f"{source_docs_text}\n\n"
+            f"{previous_section}\n\n"
+            f"Return ONLY valid JSON matching the v4 output schema."
+        )
+
+        full_prompt = PROGRAM_SYSTEM_PROMPT + "\n\n" + chunk_user_prompt
+        chunk_max_tokens = self._get_safe_max_tokens(full_prompt, target_tokens=4096)
+
+        try:
+            result = self.llm.run(prompt=full_prompt, max_tokens=chunk_max_tokens)
+            raw_response = result["replies"][0]
+        except Exception as e:
+            err_str = str(e)
+            if "ContextWindowExceededError" in err_str or "maximum context length" in err_str:
+                retry_tokens = max(1024, chunk_max_tokens // 2)
+                result = self.llm.run(prompt=full_prompt, max_tokens=retry_tokens)
+                raw_response = result["replies"][0]
+            else:
+                logger.error(f"ProgramAgent pass {pass_idx + 1} LLM call failed: {e}")
+                raise RuntimeError(f"Chunked generation failed at pass {pass_idx + 1}: {e}") from e
+
+        data = self._parse_llm_response(raw_response)
+        chunk_items, chunk_questions, chunk_nr, _, c_errors = self._validate_program_output(
+            data, chunk_cards
+        )
+        return {
+            "pass_idx": pass_idx,
+            "data": data,
+            "items": chunk_items,
+            "questions": chunk_questions,
+            "non_relevant": chunk_nr,
+            "errors": c_errors,
+        }
+
     def _generate_chunked_program(
         self,
         project_context: str,
@@ -952,68 +1009,60 @@ class ProgramAgent:
         source_batches = self._chunk_source_documents(source_documents, chunk_size=9000, overlap=300) or [[]]
         card_chunks = [brief_cards[i : i + chunk_size] for i in range(0, len(brief_cards), chunk_size)] or [[]]
 
-        # Pair document batches and card chunks so 100% of both are processed without overflow
+        # Pair document batches and card chunks so 100% of both are processed without overflow.
+        # Run in bounded concurrent batches of 4 so large briefs finish ~4x faster without overloading Qwen.
         total_passes = max(len(source_batches), len(card_chunks))
-        for pass_idx in range(total_passes):
-            if cancel_check and cancel_check():
-                raise RuntimeError("Program generation cancelled by user.")
-            if deadline_ts and time.time() > deadline_ts:
-                raise TimeoutError("Generation timed out after 10 minutes. Please click Generate Program to start fresh.")
-            doc_batch = source_batches[pass_idx] if pass_idx < len(source_batches) else []
-            chunk_cards = card_chunks[pass_idx] if pass_idx < len(card_chunks) else []
-            source_docs_text = self._format_source_documents(doc_batch)
+        batch_size = 4
+        with ThreadPoolExecutor(max_workers=batch_size) as pool:
+            for batch_start in range(0, total_passes, batch_size):
+                if cancel_check and cancel_check():
+                    raise RuntimeError("Program generation cancelled by user.")
+                if deadline_ts and time.time() > deadline_ts:
+                    raise TimeoutError("Generation timed out after 20 minutes. Please click Generate Program to start fresh.")
 
-            logger.info(
-                f"ProgramAgent: Processing pass {pass_idx + 1}/{total_passes} "
-                f"({len(chunk_cards)} cards, {len(doc_batch)} doc batch(es))"
-            )
-            if progress_cb:
-                progress_cb(f"Analyzing document & card pass {pass_idx + 1} of {total_passes}...")
+                batch_end = min(batch_start + batch_size, total_passes)
+                if progress_cb:
+                    progress_cb(
+                        f"Analyzing document & card passes {batch_start + 1}-{batch_end} of {total_passes}..."
+                    )
 
-            brief_cards_text = self._format_brief_cards(chunk_cards)
+                futures = {
+                    pool.submit(
+                        self._run_single_chunk_pass,
+                        pass_idx,
+                        total_passes,
+                        project_context,
+                        card_chunks[pass_idx] if pass_idx < len(card_chunks) else [],
+                        source_batches[pass_idx] if pass_idx < len(source_batches) else [],
+                        previous_section,
+                    ): pass_idx
+                    for pass_idx in range(batch_start, batch_end)
+                }
 
-            chunk_user_prompt = (
-                f"{project_context}\n\n"
-                f"PASS {pass_idx + 1} OF {total_passes} SPATIAL IDENTIFICATION:\n"
-                f"Classify all raw document content and Brief Cards in this batch per System Prompt v4.\n\n"
-                f"BRIEF CARDS (Batch):\n{brief_cards_text}\n\n"
-                f"{source_docs_text}\n\n"
-                f"{previous_section}\n\n"
-                f"Return ONLY valid JSON matching the v4 output schema."
-            )
+                batch_results = {}
+                for fut in as_completed(futures):
+                    res = fut.result()
+                    batch_results[res["pass_idx"]] = res
 
-            full_prompt = PROGRAM_SYSTEM_PROMPT + "\n\n" + chunk_user_prompt
-            chunk_max_tokens = self._get_safe_max_tokens(full_prompt, target_tokens=4096)
+                if cancel_check and cancel_check():
+                    raise RuntimeError("Program generation cancelled by user.")
+                if deadline_ts and time.time() > deadline_ts:
+                    raise TimeoutError("Generation timed out after 20 minutes. Please click Generate Program to start fresh.")
 
-            t_start = time.time()
-            try:
-                result = self.llm.run(prompt=full_prompt, max_tokens=chunk_max_tokens)
-                raw_response = result["replies"][0]
-                meta = result.get("meta", [{}])[0]
-            except Exception as e:
-                err_str = str(e)
-                if "ContextWindowExceededError" in err_str or "maximum context length" in err_str:
-                    retry_tokens = max(1024, chunk_max_tokens // 2)
-                    result = self.llm.run(prompt=full_prompt, max_tokens=retry_tokens)
-                    raw_response = result["replies"][0]
-                    meta = result.get("meta", [{}])[0]
-                else:
-                    logger.error(f"ProgramAgent pass {pass_idx + 1} LLM call failed: {e}")
-                    raise RuntimeError(f"Chunked generation failed at pass {pass_idx + 1}: {e}") from e
+                for pass_idx in range(batch_start, batch_end):
+                    res = batch_results[pass_idx]
+                    data = res["data"]
+                    for k in agg_v4:
+                        val = data.get(k)
+                        if isinstance(val, list):
+                            agg_v4[k].extend(val)
+                    aggregated_items.extend(res["items"])
+                    aggregated_questions.extend(res["questions"])
+                    aggregated_non_relevant.extend(res["non_relevant"])
+                    validation_errors.extend(res["errors"])
 
-            data = self._parse_llm_response(raw_response)
-            for k in agg_v4:
-                val = data.get(k)
-                if isinstance(val, list):
-                    agg_v4[k].extend(val)
-            chunk_items, chunk_questions, chunk_nr, _, c_errors = self._validate_program_output(
-                data, chunk_cards
-            )
-
-            aggregated_items.extend(chunk_items)
-            aggregated_questions.extend(chunk_questions)
-            aggregated_non_relevant.extend(chunk_nr)
-            validation_errors.extend(c_errors)
+                if progress_cb:
+                    progress_cb(f"Completed {batch_end} of {total_passes} document & card passes...")
 
         # Consolidate items across all chunks
         final_items = self._consolidate_semantic_duplicates(aggregated_items)

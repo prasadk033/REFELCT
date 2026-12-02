@@ -65,7 +65,7 @@ def _get_redis_client():
         return None
 
 
-def _acquire_generation_lock(project_id: str, ttl_seconds: int = 600) -> bool:
+def _acquire_generation_lock(project_id: str, ttl_seconds: int = 1200) -> bool:
     """
     Acquire distributed lock for program generation via Redis,
     falling back to in-memory active_locks tracking if Redis is unreachable.
@@ -264,10 +264,10 @@ def _get_generation_status(project_id: str) -> Dict[str, Any]:
             should_expire = True
             expire_reason = "Previous generation was interrupted when the backend container restarted. Please click Generate Program to start fresh."
 
-        # 2. Hard timeout: Map-reduce with multiple chunks takes at most 5-7 minutes.
-        elif elapsed > 600:
+        # 2. Hard timeout: Parallel map-reduce with multiple chunks should complete well within 20 minutes.
+        elif elapsed > 1200:
             should_expire = True
-            expire_reason = "Generation timed out after 10 minutes. Please click Generate Program to start fresh."
+            expire_reason = "Generation timed out after 20 minutes. Please click Generate Program to start fresh."
 
         # 3. AI Service is completely down (after giving 45s grace period)
         elif elapsed > 45:
@@ -1179,7 +1179,7 @@ def _run_program_generation(
     from agents.brief_agent import format_project_context
 
     gen_started_at = time.time()
-    deadline_ts = gen_started_at + 600.0
+    deadline_ts = gen_started_at + 1200.0
     _set_generation_status(project_id, {
         "status": "generating",
         "error": None,
@@ -1323,7 +1323,7 @@ def _run_program_generation(
             if _is_program_cancelled(project_id):
                 raise RuntimeError("Program generation cancelled by user.")
             if time.time() > deadline_ts:
-                raise TimeoutError("Generation timed out after 10 minutes. Please click Generate Program to start fresh.")
+                raise TimeoutError("Generation timed out after 20 minutes. Please click Generate Program to start fresh.")
             _set_generation_status(project_id, {
                 "status": "generating",
                 "error": None,
@@ -1352,10 +1352,10 @@ def _run_program_generation(
             return
 
         if time.time() > deadline_ts:
-            logger.warning(f"Program generation exceeded 600s hard deadline for project {project_id}; discarding late output.")
+            logger.warning(f"Program generation exceeded 1200s hard deadline for project {project_id}; discarding late output.")
             _set_generation_status(project_id, {
                 "status": "failed",
-                "error": "Generation timed out after 10 minutes. Please click Generate Program to start fresh.",
+                "error": "Generation timed out after 20 minutes. Please click Generate Program to start fresh.",
                 "failed_at": time.time(),
             })
             db.rollback()
@@ -1529,7 +1529,7 @@ def generate_program(
             raise HTTPException(status_code=500, detail=f"Failed to publish existing Program draft: {str(e)}")
 
     # Guard against concurrent duplicate generation runs
-    if not _acquire_generation_lock(project_id, ttl_seconds=600):
+    if not _acquire_generation_lock(project_id, ttl_seconds=1200):
         raise HTTPException(
             status_code=409,
             detail="Program generation is already in progress for this project. Please wait for the current run to finish."
