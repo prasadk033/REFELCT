@@ -9,6 +9,7 @@ export default function ProjectShell({ children, project, isTaskRunning = false 
   const { user, logout } = useAuth()
 
   const projectId = project?.id
+  const hasProjectData = Boolean((project?.card_count || 0) > 0 || (project?.source_count || 0) > 0)
   const isBrief = location.pathname.includes('/brief')
   const isProgram = location.pathname.includes('/program')
   const isContext = location.pathname.includes('/context')
@@ -79,18 +80,18 @@ export default function ProjectShell({ children, project, isTaskRunning = false 
             <span className="p-nav-text">Brief</span>
           </button>
 
-          {/* Program — active workspace */}
+          {/* Program — locked until project has sources or cards */}
           <button
-            className={`p-nav-item ${isProgram ? 'active' : ''} ${isTaskRunning ? 'disabled' : ''}`}
+            className={`p-nav-item ${isProgram ? 'active' : ''} ${(!hasProjectData || isTaskRunning) ? 'disabled' : ''}`}
             onClick={() => {
               if (isTaskRunning) {
                 alert('⚠️ A background task (extraction or analysis) is actively running in this project. Please wait for it to finish or click "Stop & Complete Extraction" before opening Program.')
                 return
               }
-              projectId && navigate(`/projects/${projectId}/program`)
+              if (hasProjectData && projectId) navigate(`/projects/${projectId}/program`)
             }}
-            title={isTaskRunning ? "Extraction running in background — wait until completed or stop it" : ""}
-            style={isTaskRunning ? { opacity: 0.5, cursor: 'not-allowed' } : {}}
+            title={isTaskRunning ? "Extraction running in background — wait until completed or stop it" : !hasProjectData ? "Workspace locked until at least one source or Brief card is added" : ""}
+            style={(!hasProjectData || isTaskRunning) ? { opacity: 0.5, cursor: 'not-allowed' } : {}}
           >
             <span className="p-nav-icon">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" width="15" height="15">
@@ -102,9 +103,16 @@ export default function ProjectShell({ children, project, isTaskRunning = false 
           </button>
 
           <button
-            className={`p-nav-item ${isContext ? 'active' : ''}`}
-            onClick={() => projectId && navigate(`/projects/${projectId}/context`)}
-            title="Cultural Context Knowledge System (Phase 1)"
+            className={`p-nav-item ${isContext ? 'active' : ''} ${(!hasProjectData || isTaskRunning) ? 'disabled' : ''}`}
+            onClick={() => {
+              if (isTaskRunning) {
+                alert('⚠️ A background task (extraction or analysis) is actively running in this project. Please wait for it to finish or click "Stop & Complete Extraction" before opening Context.')
+                return
+              }
+              if (hasProjectData && projectId) navigate(`/projects/${projectId}/context`)
+            }}
+            title={isTaskRunning ? "Extraction running in background — wait until completed or stop it" : !hasProjectData ? "Workspace locked until at least one source or Brief card is added" : "Cultural Context Knowledge System (Phase 1)"}
+            style={(!hasProjectData || isTaskRunning) ? { opacity: 0.5, cursor: 'not-allowed' } : {}}
           >
             <span className="p-nav-icon">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" width="15" height="15">

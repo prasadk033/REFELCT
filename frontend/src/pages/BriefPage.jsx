@@ -263,6 +263,8 @@ function getCardStatusStyle(card, isSelected) {
   }
 }
 
+const briefWorkspaceCache = new Map()
+
 export default function BriefPage() {
   const { projectId: routeProjectId } = useParams()
   const navigate = useNavigate()
@@ -329,7 +331,18 @@ export default function BriefPage() {
   }, [routeProjectId])
 
   async function initWorkspace() {
-    setLoading(true)
+    const cached = routeProjectId ? briefWorkspaceCache.get(routeProjectId) : null
+    if (cached) {
+      setActiveProjectId(routeProjectId)
+      setProject(cached.project)
+      setCards(cached.cards)
+      setSources(cached.sources)
+      setPublishedBriefVersions(cached.publishedBriefVersions)
+      setBriefVersionStatus(cached.briefVersionStatus)
+      setLoading(false)
+    } else {
+      setLoading(true)
+    }
     try {
       let currentId = routeProjectId
       if (!currentId) {
@@ -348,6 +361,13 @@ export default function BriefPage() {
           listPublishedBriefVersions(currentId, 5).catch(() => []),
           getBriefVersionStatus(currentId).catch(() => null),
         ])
+        briefWorkspaceCache.set(currentId, {
+          project: p,
+          cards: c || [],
+          sources: s || [],
+          publishedBriefVersions: pubList || [],
+          briefVersionStatus: status,
+        })
         setProject(p)
         setCards(c || [])
         setSources(s || [])
@@ -356,7 +376,7 @@ export default function BriefPage() {
       }
     } catch (err) {
       console.error(err)
-      setError(err.message)
+      if (!cached) setError(err.message)
     } finally {
       setLoading(false)
     }

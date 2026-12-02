@@ -802,7 +802,7 @@ export default function ExtractionReviewPage() {
                   </div>
                   
                   <div className="extract-detail-actions">
-                    {((selectedSource.file_type !== 'virtual/osm') || (!selectedSource.extracted_text?.trim() || selectedSource.processing_status === 'failed' || selectedSource.processing_status === 'paused')) && selectedSource.version == null && (
+                    {selectedSource.version == null && (
                       <button
                         className="extract-btn-action-reparse"
                         onClick={handleReparseSingle}
