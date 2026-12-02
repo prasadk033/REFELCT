@@ -509,6 +509,12 @@ class ProductionReadinessTests(unittest.TestCase):
         self.assertEqual(res_g["status"], "cancelling")
         # Progress callback cannot revert cancelling back to generating
         self.assertFalse(_set_generation_status(pid, {"status": "generating", "run_id": "r-g", "step": "Late"}, expected_run_id="r-g"))
+        # A new run can take over lock ownership from cancelling state without 409 conflict
+        from routes.program import _acquire_generation_lock
+        self.assertTrue(_acquire_generation_lock(pid, run_id="r-new", ttl_seconds=60, force=True))
+        _release_generation_lock(pid, run_id="r-g")
+        self.assertFalse(_acquire_generation_lock(pid, run_id="r-other", ttl_seconds=60))
+        _release_generation_lock(pid, run_id="r-new")
 
         # Terminal timed_out is preserved unless dismiss=True
         _set_generation_status(pid, {"status": "timed_out", "run_id": "r-t", "error": "Timed out"})

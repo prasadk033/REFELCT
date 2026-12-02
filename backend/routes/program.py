@@ -71,17 +71,23 @@ def _get_redis_client():
         return None
 
 
-def _acquire_generation_lock(project_id: str, run_id: str, ttl_seconds: int = PROGRAM_MAX_RUNTIME_SECONDS) -> bool:
+def _acquire_generation_lock(
+    project_id: str,
+    run_id: str,
+    ttl_seconds: int = PROGRAM_MAX_RUNTIME_SECONDS,
+    force: bool = False,
+) -> bool:
     """
     Acquire distributed lock for program generation via Redis (storing run_id ownership),
     falling back to in-memory active_locks tracking if Redis is unreachable.
-    Returns True if acquired, False if already locked.
+    When force=True (e.g. taking over from a run already in 'cancelling' state), overwrites the lock.
+    Returns True if acquired, False if already locked by another active run.
     """
     r = _get_redis_client()
     if r:
         try:
             lock_key = f"lock:program_gen:{project_id}"
-            acquired = r.set(lock_key, run_id, nx=True, ex=ttl_seconds)
+            acquired = r.set(lock_key, run_id, nx=not force, ex=ttl_seconds)
             if acquired:
                 _active_locks[project_id] = (run_id, time.time() + ttl_seconds)
                 return True
@@ -92,7 +98,7 @@ def _acquire_generation_lock(project_id: str, run_id: str, ttl_seconds: int = PR
     # Local active_locks fallback
     now = time.time()
     existing = _active_locks.get(project_id)
-    if existing and now < existing[1]:
+    if not force and existing and now < existing[1]:
         return False
     _active_locks[project_id] = (run_id, now + ttl_seconds)
     return True
@@ -1654,13 +1660,31 @@ def generate_program(
             db.rollback()
             raise HTTPException(status_code=500, detail=f"Failed to publish existing Program draft: {str(e)}")
 
-    # Guard against concurrent duplicate generation runs with run_id ownership
+    # Guard against concurrent duplicate generation runs with run_id ownership.
+    # If the previous run is already cancelling or terminal, allow the new run to take over cleanly.
     run_id = str(uuid.uuid4())
     if not _acquire_generation_lock(project_id, run_id=run_id, ttl_seconds=PROGRAM_MAX_RUNTIME_SECONDS):
-        raise HTTPException(
-            status_code=409,
-            detail="Program generation is already in progress for this project. Please wait for the current run to finish."
-        )
+        cur_state = _read_raw_generation_status(project_id)
+        cur_status = cur_state.get("status", "idle")
+        if cur_status in ("cancelling", "idle") or cur_status in TERMINAL_PROGRAM_STATES:
+            old_run_id = cur_state.get("run_id")
+            if old_run_id:
+                _mark_program_cancelled(project_id, old_run_id)
+            _acquire_generation_lock(
+                project_id,
+                run_id=run_id,
+                ttl_seconds=PROGRAM_MAX_RUNTIME_SECONDS,
+                force=True,
+            )
+            logger.info(
+                f"Program generation takeover for project {project_id}: "
+                f"old_run={old_run_id} ({cur_status}) -> new_run={run_id}"
+            )
+        else:
+            raise HTTPException(
+                status_code=409,
+                detail="Program generation is already in progress for this project. Please wait for the current run to finish."
+            )
 
     # Clear legacy project-level cancellation flags before starting this new run_id
     r = _get_redis_client()
