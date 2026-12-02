@@ -8,6 +8,7 @@ import {
   updateProgramItem,
   deleteProgramItem,
   generateProgram,
+  resetProgramStatus,
   listProgramQuestions,
   createProgramQuestion,
   updateProgramQuestion,
@@ -74,7 +75,7 @@ export default function ProgramPage() {
     setIsGenerating(false)
     setShowGenModal(false)
     try {
-      await fetch(`/api/projects/${projectId}/program/status/reset`, { credentials: 'include', method: 'POST' })
+      await resetProgramStatus(projectId)
     } catch (e) { }
     showToastMsg('Program generation cancelled')
     loadData()
@@ -311,7 +312,7 @@ export default function ProgramPage() {
           cleanupPolling()
           setIsGenerating(false)
           setShowGenModal(false)
-          fetch(`/api/projects/${projectId}/program/status/reset`, { credentials: 'include', method: 'POST' }).catch(() => {})
+          resetProgramStatus(projectId).catch(() => {})
           setError('Program synthesis failed: Generation timed out after 10 minutes. Please click Generate Program to start fresh.')
           showToastMsg('✕ Program synthesis timed out')
         }

@@ -328,6 +328,10 @@ export async function deleteProgramItem(itemId) {
   return apiFetch(`/api/program/items/${itemId}`, { method: 'DELETE' });
 }
 
+export async function resetProgramStatus(projectId) {
+  return apiFetch(`/api/projects/${projectId}/program/status/reset`, { method: 'POST' });
+}
+
 export async function generateProgram(projectId, options = {}) {
   const body = (typeof options === 'object' && options !== null)
     ? options
