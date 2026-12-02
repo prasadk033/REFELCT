@@ -855,6 +855,34 @@ class RulebookV3ClosureAndR16Tests(unittest.TestCase):
         self.assertEqual(res["cards"][0]["title"], "Recovered Card")
         self.assertEqual(mock_client.chat.call_count, 3)
 
+    def test_bug_022_card_title_syncs_when_year_changed_in_content(self):
+        from db import User, Project, Card
+        from routes.cards import update_card
+        from schemas.models import CardUpdate
+
+        uid, pid, cid = "u-22", "p-22", "c-22"
+        user = User(id=uid, email="arch@example.com", name="Arch")
+        self.db.add(user)
+        self.db.add(Project(id=pid, user_id=uid, name="Heritage", project_type="Museum"))
+        self.db.add(Card(
+            id=cid,
+            project_id=pid,
+            card_type="HISTORY",
+            title="Constructed in 1963",
+            content="The original hall was constructed in 1963.",
+            status="pending",
+        ))
+        self.db.commit()
+
+        updated = update_card(
+            card_id=cid,
+            body=CardUpdate(title="Constructed in 1963", content="The original hall was constructed in 1973."),
+            user=user,
+            db=self.db,
+        )
+        self.assertEqual(updated.title, "Constructed in 1973")
+        self.assertIn("1973", updated.content)
+
 
 if __name__ == "__main__":
     unittest.main()

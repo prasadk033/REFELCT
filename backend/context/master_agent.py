@@ -1030,7 +1030,17 @@ CARDS OUTPUT ({len(cards_out)} cards):
         if not accepted_mod:
             raise RuntimeError("Card modification failed after 3 attempts; original card preserved.")
 
+        old_ctx_content = card.content or ""
         card.content = accepted_mod["updated_content"].strip()
+        if accepted_mod.get("updated_title"):
+            card.title = str(accepted_mod["updated_title"]).strip()
+        elif card.title:
+            old_years = re.findall(r"\b(1[0-9]{3}|20[0-9]{2})\b", old_ctx_content)
+            new_years = re.findall(r"\b(1[0-9]{3}|20[0-9]{2})\b", card.content)
+            removed_years = [y for y in old_years if y not in new_years]
+            added_years = [y for y in new_years if y not in old_years]
+            if len(removed_years) == 1 and len(added_years) == 1 and removed_years[0] in card.title:
+                card.title = card.title.replace(removed_years[0], added_years[0])
         card.research_register = accepted_mod.get("research_register") or card.research_register
         card.confidence = accepted_mod.get("confidence") or card.confidence
         card.version = (card.version or 1) + 1

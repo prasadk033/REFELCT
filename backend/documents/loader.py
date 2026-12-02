@@ -21,6 +21,7 @@ import io
 import time
 import re
 import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import List, Dict, Any, Tuple, Optional, Callable
 
@@ -216,6 +217,50 @@ class DocumentLoader:
         else:
             raise ValueError(f"Unsupported document type for vision processing: {ext}")
 
+    def _dispatch_vision_page(self, page_bytes: bytes, page_num: int, filename: str) -> str:
+        """Send a single rendered page JPEG to Qwen-VL with 1 transient retry (strict no-fallback)."""
+        max_retries = 1
+        res = None
+        for attempt in range(max_retries + 1):
+            try:
+                res = qwen_vision.extract_from_image(
+                    image_data=page_bytes,
+                    filename=f"{filename}_page_{page_num}.jpg",
+                    prompt_type="document",
+                )
+                if res.get("success") and res.get("text"):
+                    break
+
+                err_msg = res.get("error") or ""
+                is_permanent = any(k in err_msg for k in ("401", "403", "400", "invalid_api_key", "unauthorized"))
+                if is_permanent:
+                    break
+
+                if attempt < max_retries:
+                    logger.warning(f"Transient Qwen-VL failure on {filename} page {page_num} (attempt {attempt + 1}): {err_msg}. Retrying once...")
+                    time.sleep(2)
+            except Exception as req_err:
+                if attempt < max_retries:
+                    logger.warning(f"Transient network exception on {filename} page {page_num} (attempt {attempt + 1}): {req_err}. Retrying once...")
+                    time.sleep(2)
+                else:
+                    raise req_err
+
+        if not res or not res.get("success") or not res.get("text"):
+            error_detail = res.get("error") if res else f"Vision model failed to analyze page {page_num}"
+            logger.error(f"Qwen-VL failed on {filename} page {page_num} after retry: {error_detail}")
+            if res and res.get("is_ai_service_error"):
+                raise AIServiceError(f"Page {page_num} extraction failed: {error_detail}")
+            raise RuntimeError(f"Page {page_num} extraction failed: {error_detail}")
+
+        extracted_content = res["text"].strip()
+        return (
+            f"Source: {filename}\n"
+            f"Page: {page_num}\n"
+            f"Extraction:\n"
+            f"{extracted_content}"
+        )
+
     def _extract_pdf_pages_vision(
         self,
         file_path: str,
@@ -225,9 +270,9 @@ class DocumentLoader:
         existing_text: Optional[str] = None,
     ) -> str:
         """
-        Convert PDF page-by-page into optimized JPEG images, dispatch each page to Qwen-VL,
-        persist each page result incrementally (checkpointing), support single retry on transient
-        errors, and combine the structured extraction while strictly preserving page provenance.
+        Convert PDF page-by-page into optimized JPEG images, dispatch pages to Qwen-VL
+        in bounded concurrent batches (4 pages at a time), persist checkpoints after each batch,
+        and combine structured extraction while strictly preserving page provenance.
         """
         import pypdfium2 as pdfium
         from PIL import Image
@@ -239,7 +284,7 @@ class DocumentLoader:
             logger.error(f"Failed to open PDF {filename} with pypdfium2: {e}")
             raise RuntimeError(f"Could not render PDF pages: {e}")
 
-        logger.info(f"Starting Qwen-VL page-by-page vision extraction for {filename} ({total_pages} pages)")
+        logger.info(f"Starting concurrent Qwen-VL page-by-page vision extraction for {filename} ({total_pages} pages)")
         
         # Checkpoint: parse any pages already extracted from previous runs
         checkpointed_pages: Dict[int, str] = {}
@@ -252,111 +297,73 @@ class DocumentLoader:
                     checkpointed_pages[p_num] = b.strip()
 
         page_extractions: List[str] = []
+        batch_size = 4
 
         try:
-            for page_idx in range(total_pages):
-                page_num = page_idx + 1
+            for batch_start in range(0, total_pages, batch_size):
+                batch_end = min(total_pages, batch_start + batch_size)
 
-                # Immediate Cancellation / Deletion Check
+                # Immediate Cancellation / Deletion Check before each batch
                 if is_extraction_cancelled(source_id=source_id, file_path=file_path) or not Path(file_path).exists():
-                    print(f"\n[REFLECT] ⏹ Extraction halted immediately for '{filename}' (page {page_num}/{total_pages}): cancelled by user.\n")
-                    logger.warning(f"Extraction halted for {filename} (page {page_num}/{total_pages}): source cancelled or deleted.")
+                    print(f"\n[REFLECT] ⏹ Extraction halted immediately for '{filename}' (page {batch_start + 1}/{total_pages}): cancelled by user.\n")
+                    logger.warning(f"Extraction halted for {filename} (page {batch_start + 1}/{total_pages}): source cancelled or deleted.")
                     raise RuntimeError(f"Extraction cancelled for {filename}")
 
-                # Checkpoint Check: reuse already extracted page from prior attempt
-                if page_num in checkpointed_pages:
-                    logger.info(f"Page {page_num}/{total_pages} of {filename} already completed (checkpoint found). Reusing.")
-                    page_extractions.append(checkpointed_pages[page_num])
-                    if on_page_completed:
-                        current_joined = "\n\n---\n\n".join(page_extractions)
-                        on_page_completed(page_num, total_pages, current_joined)
-                    continue
+                batch_results: Dict[int, str] = {}
+                pending_render: List[Tuple[int, bytes]] = []
 
-                logger.info(f"Rendering page {page_num}/{total_pages} of {filename} for Qwen-VL")
-                
-                # Render full page (scale=2 = 144 DPI)
-                page = pdf[page_idx]
-                pil_image = page.render(scale=2).to_pil()
+                for page_idx in range(batch_start, batch_end):
+                    page_num = page_idx + 1
+                    if page_num in checkpointed_pages:
+                        logger.info(f"Page {page_num}/{total_pages} of {filename} already completed (checkpoint found). Reusing.")
+                        batch_results[page_num] = checkpointed_pages[page_num]
+                        continue
 
-                # Ensure RGB mode (handles alpha channel or palette modes)
-                if pil_image.mode in ('RGBA', 'LA', 'P'):
-                    rgb_img = Image.new('RGB', pil_image.size, (255, 255, 255))
-                    if pil_image.mode == 'RGBA':
-                        rgb_img.paste(pil_image, mask=pil_image.split()[3])
-                    else:
-                        rgb_img.paste(pil_image)
-                    pil_image = rgb_img
-                elif pil_image.mode != 'RGB':
-                    pil_image = pil_image.convert('RGB')
+                    logger.info(f"Rendering page {page_num}/{total_pages} of {filename} for Qwen-VL")
+                    page = pdf[page_idx]
+                    pil_image = page.render(scale=2).to_pil()
 
-                # Resize if max dimension > 1500px to maintain high architectural detail without token explosion
-                max_dim = 1500
-                if max(pil_image.size) > max_dim:
-                    scale_factor = max_dim / max(pil_image.size)
-                    new_w = max(1, int(pil_image.width * scale_factor))
-                    new_h = max(1, int(pil_image.height * scale_factor))
-                    pil_image = pil_image.resize((new_w, new_h), Image.Resampling.LANCZOS)
-
-                # Convert to optimized JPEG in-memory (drops 6MB uncompressed PNG to ~180-250KB JPEG)
-                img_byte_arr = io.BytesIO()
-                pil_image.save(img_byte_arr, format='JPEG', quality=85, optimize=True)
-                page_bytes = img_byte_arr.getvalue()
-
-                # Clean up in-memory PIL image immediately to conserve RAM
-                del pil_image
-                img_byte_arr.close()
-
-                # Dispatch page image to Qwen-VL with 1 single retry on transient failures
-                max_retries = 1
-                res = None
-                for attempt in range(max_retries + 1):
-                    try:
-                        res = qwen_vision.extract_from_image(
-                            image_data=page_bytes,
-                            filename=f"{filename}_page_{page_num}.jpg",
-                            prompt_type="document"
-                        )
-                        if res.get("success") and res.get("text"):
-                            break
-                        
-                        err_msg = res.get("error") or ""
-                        # Do NOT retry permanent errors (e.g. 401, 403, 400, bad prompt)
-                        is_permanent = any(k in err_msg for k in ("401", "403", "400", "invalid_api_key", "unauthorized"))
-                        if is_permanent:
-                            break
-
-                        if attempt < max_retries:
-                            logger.warning(f"Transient Qwen-VL failure on {filename} page {page_num} (attempt {attempt + 1}): {err_msg}. Retrying once...")
-                            time.sleep(2)
-                    except Exception as req_err:
-                        if attempt < max_retries:
-                            logger.warning(f"Transient network exception on {filename} page {page_num} (attempt {attempt + 1}): {req_err}. Retrying once...")
-                            time.sleep(2)
+                    if pil_image.mode in ('RGBA', 'LA', 'P'):
+                        rgb_img = Image.new('RGB', pil_image.size, (255, 255, 255))
+                        if pil_image.mode == 'RGBA':
+                            rgb_img.paste(pil_image, mask=pil_image.split()[3])
                         else:
-                            raise req_err
+                            rgb_img.paste(pil_image)
+                        pil_image = rgb_img
+                    elif pil_image.mode != 'RGB':
+                        pil_image = pil_image.convert('RGB')
 
-                # STRICT NO-FALLBACK CHECK:
-                if not res or not res.get("success") or not res.get("text"):
-                    error_detail = res.get("error") if res else f"Vision model failed to analyze page {page_num}"
-                    logger.error(f"Qwen-VL failed on {filename} page {page_num} after retry: {error_detail}")
-                    if res and res.get("is_ai_service_error"):
-                        raise AIServiceError(f"Page {page_num} extraction failed: {error_detail}")
-                    raise RuntimeError(f"Page {page_num} extraction failed: {error_detail}")
+                    max_dim = 1500
+                    if max(pil_image.size) > max_dim:
+                        scale_factor = max_dim / max(pil_image.size)
+                        new_w = max(1, int(pil_image.width * scale_factor))
+                        new_h = max(1, int(pil_image.height * scale_factor))
+                        pil_image = pil_image.resize((new_w, new_h), Image.Resampling.LANCZOS)
 
-                # Format with clear page provenance
-                extracted_content = res["text"].strip()
-                page_block = (
-                    f"Source: {filename}\n"
-                    f"Page: {page_num}\n"
-                    f"Extraction:\n"
-                    f"{extracted_content}"
-                )
-                page_extractions.append(page_block)
-                
-                # Checkpoint: persist incremental progress to database immediately
-                current_joined = "\n\n---\n\n".join(page_extractions)
+                    img_byte_arr = io.BytesIO()
+                    pil_image.save(img_byte_arr, format='JPEG', quality=85, optimize=True)
+                    page_bytes = img_byte_arr.getvalue()
+                    del pil_image
+                    img_byte_arr.close()
+                    pending_render.append((page_num, page_bytes))
+
+                if pending_render:
+                    with ThreadPoolExecutor(max_workers=min(batch_size, len(pending_render))) as pool:
+                        futures = {
+                            pool.submit(self._dispatch_vision_page, p_bytes, p_num, filename): p_num
+                            for p_num, p_bytes in pending_render
+                        }
+                        for fut in as_completed(futures):
+                            p_num = futures[fut]
+                            batch_results[p_num] = fut.result()
+
+                for page_idx in range(batch_start, batch_end):
+                    page_num = page_idx + 1
+                    page_extractions.append(batch_results[page_num])
+
                 if on_page_completed:
-                    on_page_completed(page_num, total_pages, current_joined)
+                    current_joined = "\n\n---\n\n".join(page_extractions)
+                    on_page_completed(batch_end, total_pages, current_joined)
 
         finally:
             try:

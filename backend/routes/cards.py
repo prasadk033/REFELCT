@@ -117,11 +117,28 @@ def update_card(
 ):
     card = _get_user_card(db, card_id, user.id)
 
+    old_title = card.title or ""
+    old_content = card.content or ""
     update_data = body.model_dump(exclude_unset=True)
+    title_explicitly_changed = (
+        "title" in update_data
+        and update_data["title"] is not None
+        and update_data["title"].strip() != old_title.strip()
+    )
     for key, value in update_data.items():
         if key == "card_type" and value:
             value = value.upper()
         setattr(card, key, value)
+
+    # BUG-022: Keep card title consistent if content changed a year token (e.g. 1963 -> 1973) and user didn't manually edit title
+    if "content" in update_data and not title_explicitly_changed and card.title:
+        import re
+        old_years = re.findall(r"\b(1[0-9]{3}|20[0-9]{2})\b", old_content)
+        new_years = re.findall(r"\b(1[0-9]{3}|20[0-9]{2})\b", card.content or "")
+        removed_years = [y for y in old_years if y not in new_years]
+        added_years = [y for y in new_years if y not in old_years]
+        if len(removed_years) == 1 and len(added_years) == 1 and removed_years[0] in card.title:
+            card.title = card.title.replace(removed_years[0], added_years[0])
 
     card.updated_at = datetime.now(timezone.utc)
     db.commit()

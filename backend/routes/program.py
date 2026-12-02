@@ -1269,10 +1269,18 @@ def _run_program_generation(
                         "key_considerations": it.key_considerations or [],
                         "notes": it.notes,
                         "status": it.status,
+                        "source_brief_card_ids": it.source_brief_card_ids or [],
                     }
                     for it in existing_working
                 ]
                 previous_version_num = "Draft"
+
+        prev_brief_map: Dict[str, List[str]] = {}
+        for pit in (previous_items or []):
+            p_name = (pit.get("name") or "").strip().lower()
+            p_ids = pit.get("source_brief_card_ids") or []
+            if p_name and p_ids:
+                prev_brief_map[p_name] = list(p_ids)
 
         project_context = format_project_context(
             project_name=project.name,
@@ -1374,6 +1382,8 @@ def _run_program_generation(
             if (item_data["name"] or "").strip().lower() in preserved_names:
                 continue
             code_idx += 1
+            norm_item_name = (item_data["name"] or "").strip().lower()
+            resolved_card_ids = item_data.get("source_brief_card_ids") or prev_brief_map.get(norm_item_name, [])
             item = ProgramItem(
                 id=str(uuid.uuid4()),
                 project_id=project_id,
@@ -1389,7 +1399,7 @@ def _run_program_generation(
                 key_considerations=item_data.get("key_considerations") or [],
                 notes=item_data.get("notes"),
                 status=item_data["status"],
-                source_brief_card_ids=item_data.get("source_brief_card_ids") or [],
+                source_brief_card_ids=resolved_card_ids,
                 source_brief_version_id=None,
                 created_by="AI",
             )
