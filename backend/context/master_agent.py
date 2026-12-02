@@ -171,6 +171,25 @@ class ContextMasterAgent:
         else:
             doc_clues_for_prompt = doc_location_excerpts
 
+        auto_coords = None
+        if not osm_cache:
+            candidate_url = next(
+                (
+                    val.strip()
+                    for val in (project.site_url or "", project.location or "")
+                    if isinstance(val, str) and val.strip().lower().startswith(("http://", "https://"))
+                ),
+                None,
+            )
+            if candidate_url:
+                try:
+                    from services.osm_site_analysis import OSMSiteAnalysisService
+                    geo = OSMSiteAnalysisService().geocode_location(candidate_url)
+                    if geo and len(geo) >= 2:
+                        auto_coords = {"lat": geo[0], "lon": geo[1]}
+                except Exception as geo_exc:
+                    logger.warning(f"Auto-geocode fallback in resolve_location failed: {geo_exc}")
+
         location_clues = {
             "project_location_field": project.location,
             "site_url": project.site_url,
@@ -178,7 +197,7 @@ class ContextMasterAgent:
             "osm_coordinates": (
                 {"lat": osm_cache.latitude, "lon": osm_cache.longitude}
                 if osm_cache
-                else None
+                else auto_coords
             ),
             "brief_location_cards": brief_loc_cards,
             "raw_document_location_clues": doc_clues_for_prompt,
@@ -187,25 +206,31 @@ class ContextMasterAgent:
 
         # Deterministic baseline in case LLM call fails
         raw_loc = (project.location or "").strip()
-        fallback_confidence = "CONFIRMED" if (raw_loc or osm_cache) else "INSUFFICIENT"
+        is_explicit_text_loc = bool(raw_loc and not raw_loc.lower().startswith(("http://", "https://")))
+        fallback_confidence = "CONFIRMED" if (is_explicit_text_loc or osm_cache or auto_coords) else "INSUFFICIENT"
         fallback_record = {
             "site_name": project.name,
             "address": raw_loc or None,
             "locality": None,
-            "city": raw_loc or None,
+            "city": raw_loc if is_explicit_text_loc else None,
             "district_or_region": None,
             "state": None,
             "country": None,
-            "coordinates": {"lat": osm_cache.latitude, "lon": osm_cache.longitude} if osm_cache else None,
+            "coordinates": (
+                {"lat": osm_cache.latitude, "lon": osm_cache.longitude}
+                if osm_cache
+                else auto_coords
+            ),
             "location_description": raw_loc or "Location not explicitly specified in project metadata.",
             "confidence_status": fallback_confidence,
-            "supporting_sources": ["Project metadata"] + (["OpenStreetMap SiteAnalysisCache"] if osm_cache else []),
-            "unresolved_location_questions": [] if raw_loc else ["Confirm exact city, locality, and site address with the architect."],
+            "supporting_sources": ["Project metadata"] + (["OpenStreetMap SiteAnalysisCache"] if osm_cache else (["Auto-geocoded site URL"] if auto_coords else [])),
+            "unresolved_location_questions": [] if (is_explicit_text_loc or auto_coords) else ["Confirm exact city, locality, and site address with the architect."],
         }
 
         prompt = f"""Resolve the actual project location from the DATA below.
 Do NOT assume the project name identifies the site location.
 Never fabricate coordinates, addresses, or locality names.
+IMPORTANT (BUG-028): If project_location_field contains an explicit non-URL city, region, or address provided by the architect (e.g. "Hyderabad, India"), or if osm_coordinates are present, treat the location as CONFIRMED or PARTIALLY_CONFIRMED unless another source names a different specific city. Generic competition wording (e.g. "choose any urban site") in the brief does NOT invalidate an explicit location entered in project_location_field.
 Return ONLY valid JSON:
 {{
   "site_name": "string or null",

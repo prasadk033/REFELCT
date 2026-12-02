@@ -487,14 +487,15 @@ def reparse_single_source(
     if not source:
         raise HTTPException(status_code=404, detail="Source not found")
 
-    # Verify AI service health upfront before enqueuing extraction
-    from llm.qwen_health import check_qwen_health, AI_UNAVAILABLE_MESSAGE
-    q_health = check_qwen_health()
-    if not q_health.get("healthy"):
-        raise HTTPException(
-            status_code=503,
-            detail=AI_UNAVAILABLE_MESSAGE
-        )
+    # Verify AI service health upfront before enqueuing extraction (skip for virtual/osm which uses OSM APIs)
+    if source.file_type != "virtual/osm":
+        from llm.qwen_health import check_qwen_health, AI_UNAVAILABLE_MESSAGE
+        q_health = check_qwen_health()
+        if not q_health.get("healthy"):
+            raise HTTPException(
+                status_code=503,
+                detail=AI_UNAVAILABLE_MESSAGE
+            )
 
     source.processing_status = "extracting"
     source.approval_status = "pending"

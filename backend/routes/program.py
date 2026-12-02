@@ -1178,11 +1178,13 @@ def _run_program_generation(
     from agents.program_agent import ProgramAgent
     from agents.brief_agent import format_project_context
 
+    gen_started_at = time.time()
+    deadline_ts = gen_started_at + 600.0
     _set_generation_status(project_id, {
         "status": "generating",
         "error": None,
         "step": "Synthesizing spatial and functional criteria from active workspace cards and sources...",
-        "started_at": time.time(),
+        "started_at": gen_started_at,
     })
 
     db = SessionLocal()
@@ -1327,11 +1329,23 @@ def _run_program_generation(
             previous_program_version=previous_version_num,
             source_documents=source_docs,
             progress_cb=_prog_cb,
+            cancel_check=lambda: _is_program_cancelled(project_id),
+            deadline_ts=deadline_ts,
         )
 
         if _is_program_cancelled(project_id):
             print(f"\n[REFLECT] ⏹ Program generation halted before saving items for project {project_id} (cancelled by user).\n")
             logger.info(f"Program generation halted before saving items for project {project_id}")
+            db.rollback()
+            return
+
+        if time.time() > deadline_ts:
+            logger.warning(f"Program generation exceeded 600s hard deadline for project {project_id}; discarding late output.")
+            _set_generation_status(project_id, {
+                "status": "failed",
+                "error": "Generation timed out after 10 minutes. Please click Generate Program to start fresh.",
+                "failed_at": time.time(),
+            })
             db.rollback()
             return
 
@@ -1447,13 +1461,18 @@ def _run_program_generation(
         )
 
     except Exception as e:
-        logger.error(f"Program generation failed for project {project_id}: {e}", exc_info=True)
-        _set_generation_status(project_id, {
-            "status": "failed",
-            "error": _sanitize_program_error(e),
-            "failed_at": time.time(),
-        })
-        db.rollback()
+        if _is_program_cancelled(project_id) or "cancelled by user" in str(e).lower():
+            logger.info(f"Program generation cancelled cleanly for project {project_id}")
+            _set_generation_status(project_id, {"status": "idle"})
+            db.rollback()
+        else:
+            logger.error(f"Program generation failed for project {project_id}: {e}", exc_info=True)
+            _set_generation_status(project_id, {
+                "status": "failed",
+                "error": _sanitize_program_error(e),
+                "failed_at": time.time(),
+            })
+            db.rollback()
     finally:
         _release_generation_lock(project_id)
         db.close()
@@ -1591,8 +1610,8 @@ def reset_program_generation_status(
     r = _get_redis_client()
     if r:
         try:
-            r.set(f"reflect:cancelled:program:{project_id}", "1", ex=300)
-            r.set(f"reflect:cancelled:{project_id}", "1", ex=300)
+            r.set(f"reflect:cancelled:program:{project_id}", "1", ex=900)
+            r.set(f"reflect:cancelled:{project_id}", "1", ex=900)
         except Exception:
             pass
     print(f"\n[REFLECT] ⏹ Stop/Reset Program Generation received for project {project_id}\n")

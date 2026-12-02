@@ -545,16 +545,16 @@ export default function ExtractionReviewPage() {
                   style={{
                     padding: '6px 14px',
                     fontSize: '12px',
-                    background: (hasUnextracted || isAnyExtracting) ? '#94a3b8' : '#059669',
-                    color: '#fff',
+                    background: allApproved ? '#e2e8f0' : (hasUnextracted || isAnyExtracting) ? '#94a3b8' : '#059669',
+                    color: allApproved ? '#64748b' : '#fff',
                     border: 'none',
                     borderRadius: '6px',
                     fontWeight: 600,
                     cursor: (actionLoading || allApproved || hasUnextracted || isAnyExtracting) ? 'not-allowed' : 'pointer'
                   }}
-                  title={isAnyExtracting ? "Extraction is currently running" : hasUnextracted ? "All sources must be extracted before you can approve all" : "Approve all extracted sources"}
+                  title={allApproved ? "All sources in this batch are already approved" : isAnyExtracting ? "Extraction is currently running" : hasUnextracted ? "All sources must be extracted before you can approve all" : "Approve all extracted sources"}
                 >
-                  {isAnyExtracting ? 'Extracting in Progress...' : hasUnextracted ? `Approve All (${pendingSources.length} - Extract First)` : `Approve All (${pendingSources.length})`}
+                  {allApproved ? `✓ All Approved (${pendingSources.length})` : isAnyExtracting ? 'Extracting in Progress...' : hasUnextracted ? `Approve All (${pendingSources.length} - Extract First)` : `Approve All (${pendingSources.length})`}
                 </button>
               )
             })()
@@ -802,18 +802,20 @@ export default function ExtractionReviewPage() {
                   </div>
                   
                   <div className="extract-detail-actions">
-                    {selectedSource.file_type !== 'virtual/osm' && selectedSource.version == null && (
+                    {((selectedSource.file_type !== 'virtual/osm') || (!selectedSource.extracted_text?.trim() || selectedSource.processing_status === 'failed' || selectedSource.processing_status === 'paused')) && selectedSource.version == null && (
                       <button
                         className="extract-btn-action-reparse"
                         onClick={handleReparseSingle}
                         disabled={actionLoading || reparsing || selectedSource?.processing_status === 'extracting'}
-                        title={selectedSource?.processing_status === 'paused' ? "Resume extraction for this document" : "Re-extract text from scratch"}
+                        title={selectedSource.file_type === 'virtual/osm' ? "Retry OpenStreetMap site analysis" : selectedSource?.processing_status === 'paused' ? "Resume extraction for this document" : "Re-extract text from scratch"}
                       >
                         {reparsing || selectedSource?.processing_status === 'extracting'
                           ? '↻ Extracting...'
-                          : selectedSource?.processing_status === 'paused'
-                            ? '▶ Continue Extraction'
-                            : '↻ Reparse'}
+                          : selectedSource.file_type === 'virtual/osm'
+                            ? '↻ Retry Site Analysis'
+                            : selectedSource?.processing_status === 'paused'
+                              ? '▶ Continue Extraction'
+                              : '↻ Reparse'}
                       </button>
                     )}
                     
@@ -1164,6 +1166,22 @@ export default function ExtractionReviewPage() {
           totalPages={extractTotalPages}
           estimatedSeconds={extractEstSeconds}
           elapsedSeconds={extractElapsedSeconds}
+          onCancel={async () => {
+            try {
+              await cancelSourceExtraction(projectId)
+            } catch (err) {
+              console.warn('Cancel extraction error:', err)
+            }
+            if (extractTimerRef.current) {
+              clearInterval(extractTimerRef.current)
+              extractTimerRef.current = null
+            }
+            setExtractModalOpen(false)
+            setReparsing(false)
+            setActionLoading(false)
+            showToast('Extraction stopped.')
+            loadData().catch(() => {})
+          }}
           onRunInBackground={() => {
             sessionStorage.setItem(`reflect_extracting_${projectId}`, 'true')
             const stepToSave = `Reparsing ${extractDocName}...`

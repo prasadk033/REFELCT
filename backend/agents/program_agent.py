@@ -907,6 +907,8 @@ class ProgramAgent:
         chunk_size: int = 25,
         source_documents: Optional[List[Dict[str, Any]]] = None,
         progress_cb=None,
+        cancel_check=None,
+        deadline_ts: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Map-reduce synthesis for large brief datasets (>30 cards) to prevent
@@ -953,6 +955,10 @@ class ProgramAgent:
         # Pair document batches and card chunks so 100% of both are processed without overflow
         total_passes = max(len(source_batches), len(card_chunks))
         for pass_idx in range(total_passes):
+            if cancel_check and cancel_check():
+                raise RuntimeError("Program generation cancelled by user.")
+            if deadline_ts and time.time() > deadline_ts:
+                raise TimeoutError("Generation timed out after 10 minutes. Please click Generate Program to start fresh.")
             doc_batch = source_batches[pass_idx] if pass_idx < len(source_batches) else []
             chunk_cards = card_chunks[pass_idx] if pass_idx < len(card_chunks) else []
             source_docs_text = self._format_source_documents(doc_batch)
@@ -1075,6 +1081,8 @@ class ProgramAgent:
         previous_program_version: Optional[int] = None,
         source_documents: Optional[List[Dict[str, Any]]] = None,
         progress_cb=None,
+        cancel_check=None,
+        deadline_ts: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Generate structured Program Items and AI Questions from current workspace Brief Cards,
@@ -1120,6 +1128,8 @@ class ProgramAgent:
                 chunk_size=CHUNK_SIZE,
                 source_documents=source_documents,
                 progress_cb=progress_cb,
+                cancel_check=cancel_check,
+                deadline_ts=deadline_ts,
             )
 
         banner = (
