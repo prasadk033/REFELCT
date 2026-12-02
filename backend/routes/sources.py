@@ -512,11 +512,10 @@ def reparse_single_source(
     db.add(job)
     db.commit()
 
-    # Clear any stale Redis cancellation flag before starting re-extraction
+    # Clear any stale Redis & in-memory cancellation flags before starting re-extraction
     try:
-        from tasks.queue import get_redis_connection
-        r = get_redis_connection()
-        r.delete(f"reflect:cancelled:{project_id}")
+        from documents.loader import clear_cancelled
+        clear_cancelled(source_id=source.id, project_id=project_id)
     except Exception:
         pass
 
@@ -757,9 +756,15 @@ def cancel_sources_extraction(
         raise HTTPException(status_code=404, detail="Project not found")
 
     # 1. Signal distributed worker via Redis to halt extraction loops immediately
+    active_jobs = db.query(ProcessingJob).filter(
+        ProcessingJob.project_id == project_id,
+        ProcessingJob.status.in_(["pending", "extracting", "cancelling"])
+    ).all()
     try:
         r = get_redis_connection()
-        r.set(f"reflect:cancelled:{project_id}", "1", ex=300)
+        r.set(f"reflect:cancelled:{project_id}", "1", ex=600)
+        for j in active_jobs:
+            r.set(f"reflect:cancelled:job:{j.id}", "1", ex=600)
     except Exception as re:
         logger.warning(f"Could not set Redis cancellation flag for project {project_id}: {re}")
 
@@ -771,30 +776,32 @@ def cancel_sources_extraction(
 
     print(f"\n[REFLECT] ⏹ Extraction Stop/Cancel received for project {project_id}\n")
 
-    # 3. Finalize any active extraction processing jobs cleanly
-    active_jobs = db.query(ProcessingJob).filter(
-        ProcessingJob.project_id == project_id,
-        ProcessingJob.status.in_(["pending", "extracting"])
-    ).all()
+    # 3. Transition active extraction processing jobs cleanly (pending -> cancelled, extracting -> cancelling)
     for j in active_jobs:
-        j.status = "completed"
-        j.current_step = "Extraction stopped by user — Extracted data saved"
+        if j.status == "pending":
+            j.status = "cancelled"
+            j.current_step = "Extraction cancelled by user"
+        else:
+            j.status = "cancelling"
+            j.current_step = "Stopping extraction..."
         j.notification_seen = False
 
-    # 4. Finalize sources: if extracted text exists, keep it as 'extracted' so user can review it
+    # 4. Preserve existing source text/approval state for any source mid-extraction
     for s in sources:
         if s.version is None and s.processing_status == "extracting":
             if s.extracted_text and s.extracted_text.strip():
                 s.processing_status = "extracted"
-                s.approval_status = "pending_review"
+                if not s.approval_status:
+                    s.approval_status = "pending_review"
                 s.processing_error = None
             else:
                 s.processing_status = "uploaded"
-                s.approval_status = "pending_review"
+                if not s.approval_status:
+                    s.approval_status = "pending_review"
 
     db.commit()
-    logger.info(f"[{project_id}] Extraction stopped and completed by user. Extracted progress preserved.")
-    return {"message": "Extraction stopped successfully. Extracted data saved."}
+    logger.info(f"[{project_id}] Extraction cancellation requested by user.")
+    return {"status": "cancelling" if any(j.status == "cancelling" for j in active_jobs) else "cancelled", "message": "Stopping extraction..."}
 
 
 @router.post("/{project_id}/sources/{source_id}/reset-version", response_model=SourceResponse)

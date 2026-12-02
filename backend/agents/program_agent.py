@@ -907,8 +907,15 @@ class ProgramAgent:
         chunk_cards: List[Dict[str, Any]],
         doc_batch: List[Dict[str, Any]],
         previous_section: str,
+        cancel_check=None,
+        deadline_ts: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Run one independent map-reduce pass and validate its extracted items."""
+        if cancel_check and cancel_check():
+            raise RuntimeError("Program generation cancelled by user.")
+        if deadline_ts and time.time() > deadline_ts:
+            raise TimeoutError("Generation timed out after 20 minutes. Please click Generate Program to start fresh.")
+
         source_docs_text = self._format_source_documents(doc_batch)
         logger.info(
             f"ProgramAgent: Processing pass {pass_idx + 1}/{total_passes} "
@@ -933,6 +940,8 @@ class ProgramAgent:
             result = self.llm.run(prompt=full_prompt, max_tokens=chunk_max_tokens)
             raw_response = result["replies"][0]
         except Exception as e:
+            if cancel_check and cancel_check():
+                raise RuntimeError("Program generation cancelled by user.") from e
             err_str = str(e)
             if "ContextWindowExceededError" in err_str or "maximum context length" in err_str:
                 retry_tokens = max(1024, chunk_max_tokens // 2)
@@ -941,6 +950,11 @@ class ProgramAgent:
             else:
                 logger.error(f"ProgramAgent pass {pass_idx + 1} LLM call failed: {e}")
                 raise RuntimeError(f"Chunked generation failed at pass {pass_idx + 1}: {e}") from e
+
+        if cancel_check and cancel_check():
+            raise RuntimeError("Program generation cancelled by user.")
+        if deadline_ts and time.time() > deadline_ts:
+            raise TimeoutError("Generation timed out after 20 minutes. Please click Generate Program to start fresh.")
 
         data = self._parse_llm_response(raw_response)
         chunk_items, chunk_questions, chunk_nr, _, c_errors = self._validate_program_output(
@@ -1006,14 +1020,15 @@ class ProgramAgent:
                 previous_program_items, previous_program_version or "Draft"
             )
 
-        source_batches = self._chunk_source_documents(source_documents, chunk_size=9000, overlap=300) or [[]]
+        source_batches = self._chunk_source_documents(source_documents, chunk_size=20000, overlap=500) or [[]]
         card_chunks = [brief_cards[i : i + chunk_size] for i in range(0, len(brief_cards), chunk_size)] or [[]]
 
         # Pair document batches and card chunks so 100% of both are processed without overflow.
         # Run in bounded concurrent batches of 4 so large briefs finish ~4x faster without overloading Qwen.
         total_passes = max(len(source_batches), len(card_chunks))
         batch_size = 4
-        with ThreadPoolExecutor(max_workers=batch_size) as pool:
+        pool = ThreadPoolExecutor(max_workers=batch_size)
+        try:
             for batch_start in range(0, total_passes, batch_size):
                 if cancel_check and cancel_check():
                     raise RuntimeError("Program generation cancelled by user.")
@@ -1035,14 +1050,29 @@ class ProgramAgent:
                         card_chunks[pass_idx] if pass_idx < len(card_chunks) else [],
                         source_batches[pass_idx] if pass_idx < len(source_batches) else [],
                         previous_section,
+                        cancel_check,
+                        deadline_ts,
                     ): pass_idx
                     for pass_idx in range(batch_start, batch_end)
                 }
 
                 batch_results = {}
-                for fut in as_completed(futures):
-                    res = fut.result()
-                    batch_results[res["pass_idx"]] = res
+                try:
+                    for fut in as_completed(futures):
+                        if cancel_check and cancel_check():
+                            for pending in futures:
+                                pending.cancel()
+                            raise RuntimeError("Program generation cancelled by user.")
+                        if deadline_ts and time.time() > deadline_ts:
+                            for pending in futures:
+                                pending.cancel()
+                            raise TimeoutError("Generation timed out after 20 minutes. Please click Generate Program to start fresh.")
+                        res = fut.result()
+                        batch_results[res["pass_idx"]] = res
+                except Exception:
+                    for pending in futures:
+                        pending.cancel()
+                    raise
 
                 if cancel_check and cancel_check():
                     raise RuntimeError("Program generation cancelled by user.")
@@ -1063,6 +1093,8 @@ class ProgramAgent:
 
                 if progress_cb:
                     progress_cb(f"Completed {batch_end} of {total_passes} document & card passes...")
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
         # Consolidate items across all chunks
         final_items = self._consolidate_semantic_duplicates(aggregated_items)

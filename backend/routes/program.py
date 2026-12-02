@@ -43,8 +43,14 @@ logger = logging.getLogger(__name__)
 
 # Generation lock & status tracking
 SERVER_BOOT_TIME = time.time()
+PROGRAM_MAX_RUNTIME_SECONDS = 1200
+PROGRAM_STALL_TIMEOUT_SECONDS = 300
+ACTIVE_PROGRAM_STATES = {"queued", "generating", "cancelling"}
+TERMINAL_PROGRAM_STATES = {"completed", "cancelled", "timed_out", "interrupted", "failed"}
+
 _generation_status: Dict[str, Dict[str, Any]] = {}
-_active_locks: Dict[str, float] = {}
+_active_locks: Dict[str, tuple] = {}
+_cancelled_program_runs: set = set()
 _redis_client_pool = None
 
 
@@ -65,9 +71,9 @@ def _get_redis_client():
         return None
 
 
-def _acquire_generation_lock(project_id: str, ttl_seconds: int = 1200) -> bool:
+def _acquire_generation_lock(project_id: str, run_id: str, ttl_seconds: int = PROGRAM_MAX_RUNTIME_SECONDS) -> bool:
     """
-    Acquire distributed lock for program generation via Redis,
+    Acquire distributed lock for program generation via Redis (storing run_id ownership),
     falling back to in-memory active_locks tracking if Redis is unreachable.
     Returns True if acquired, False if already locked.
     """
@@ -75,9 +81,9 @@ def _acquire_generation_lock(project_id: str, ttl_seconds: int = 1200) -> bool:
     if r:
         try:
             lock_key = f"lock:program_gen:{project_id}"
-            acquired = r.set(lock_key, "1", nx=True, ex=ttl_seconds)
+            acquired = r.set(lock_key, run_id, nx=True, ex=ttl_seconds)
             if acquired:
-                _active_locks[project_id] = time.time() + ttl_seconds
+                _active_locks[project_id] = (run_id, time.time() + ttl_seconds)
                 return True
             return False
         except Exception as e:
@@ -85,33 +91,64 @@ def _acquire_generation_lock(project_id: str, ttl_seconds: int = 1200) -> bool:
 
     # Local active_locks fallback
     now = time.time()
-    locked_until = _active_locks.get(project_id, 0)
-    if now < locked_until:
+    existing = _active_locks.get(project_id)
+    if existing and now < existing[1]:
         return False
-    _active_locks[project_id] = now + ttl_seconds
+    _active_locks[project_id] = (run_id, now + ttl_seconds)
     return True
 
 
-def _release_generation_lock(project_id: str):
-    """Release distributed generation lock across Redis and local memory."""
-    _active_locks.pop(project_id, None)
+def _release_generation_lock(project_id: str, run_id: Optional[str] = None):
+    """Release distributed generation lock only if owned by run_id (or unconditionally when run_id is None)."""
+    existing = _active_locks.get(project_id)
+    if run_id is None or (existing and existing[0] == run_id):
+        _active_locks.pop(project_id, None)
     r = _get_redis_client()
     if r:
         try:
-            r.delete(f"lock:program_gen:{project_id}")
+            lock_key = f"lock:program_gen:{project_id}"
+            if run_id is None:
+                r.delete(lock_key)
+            else:
+                current = r.get(lock_key)
+                if current is not None:
+                    if isinstance(current, bytes):
+                        current = current.decode("utf-8")
+                    if current == run_id:
+                        r.delete(lock_key)
         except Exception as e:
             logger.debug(f"Redis lock release error: {e}")
 
 
-def _is_program_cancelled(project_id: str) -> bool:
-    """Check if program generation was cancelled or reset for this project."""
-    st = _get_generation_status(project_id)
-    if st.get("status") in ("idle", "cancelled"):
+def _mark_program_cancelled(project_id: str, run_id: Optional[str] = None):
+    """Record run-scoped (and project-scoped fallback) cancellation flags."""
+    if run_id:
+        _cancelled_program_runs.add(run_id)
+    r = _get_redis_client()
+    if r:
+        try:
+            if run_id:
+                r.set(f"reflect:cancelled:program:{project_id}:{run_id}", "1", ex=3600)
+            r.set(f"reflect:cancelled:program:{project_id}", "1", ex=300)
+        except Exception:
+            pass
+
+
+def _is_program_cancelled(project_id: str, run_id: Optional[str] = None) -> bool:
+    """Check if program generation run was cancelled, timed out, or superseded."""
+    if run_id and run_id in _cancelled_program_runs:
+        return True
+    st = _read_raw_generation_status(project_id)
+    if run_id and st.get("run_id") and st.get("run_id") != run_id:
+        return True
+    if st.get("status") in ("idle", "cancelling", "cancelled", "timed_out", "interrupted"):
         return True
     r = _get_redis_client()
     if r:
         try:
-            if r.exists(f"reflect:cancelled:program:{project_id}") or r.exists(f"reflect:cancelled:{project_id}"):
+            if run_id and r.exists(f"reflect:cancelled:program:{project_id}:{run_id}"):
+                return True
+            if not run_id and r.exists(f"reflect:cancelled:program:{project_id}"):
                 return True
         except Exception:
             pass
@@ -215,24 +252,8 @@ def _load_program_v4_metadata(db: Session, project_id: str) -> Dict[str, Any]:
     return empty
 
 
-def _set_generation_status(project_id: str, status_data: Dict[str, Any]):
-    """Set generation status across processes via Redis with in-memory fallback."""
-    _generation_status[project_id] = status_data
-    r = _get_redis_client()
-    if r:
-        try:
-            import json
-            status_key = f"status:program_gen:{project_id}"
-            r.set(status_key, json.dumps(status_data), ex=3600)
-        except Exception as e:
-            logger.debug(f"Redis status persistence error: {e}")
-
-
-def _get_generation_status(project_id: str) -> Dict[str, Any]:
-    """Get generation status across processes via Redis with in-memory fallback.
-    Automatically expires ghost tasks if a container was restarted or timed out.
-    """
-    status_data = None
+def _read_raw_generation_status(project_id: str) -> Dict[str, Any]:
+    """Read raw generation status from Redis or in-memory fallback without side effects."""
     r = _get_redis_client()
     if r:
         try:
@@ -242,55 +263,112 @@ def _get_generation_status(project_id: str) -> Dict[str, Any]:
             if raw:
                 if isinstance(raw, bytes):
                     raw = raw.decode("utf-8")
-                status_data = json.loads(raw)
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    return parsed
         except Exception:
             pass
-    if not status_data:
-        status_data = _generation_status.get(project_id, {"status": "idle"})
+    return dict(_generation_status.get(project_id, {"status": "idle"}))
 
-    # Auto-expire ghost tasks (e.g. if container was recreated/killed with code 137, or timeout > 600s)
-    if status_data.get("status") == "generating":
+
+def _set_generation_status(
+    project_id: str,
+    status_data: Dict[str, Any],
+    expected_run_id: Optional[str] = None,
+) -> bool:
+    """
+    Atomically-guarded generation status update across processes via Redis with in-memory fallback.
+    Enforces run_id ownership and terminal-state immutability so stale callbacks cannot overwrite
+    terminal states (COMPLETED/CANCELLED/TIMED_OUT/INTERRUPTED/FAILED) or newer runs.
+    """
+    new_status = status_data.get("status")
+    current = _read_raw_generation_status(project_id)
+    cur_run_id = current.get("run_id")
+    cur_status = current.get("status", "idle")
+
+    if expected_run_id is not None:
+        if cur_run_id and cur_run_id != expected_run_id:
+            return False
+        if cur_run_id == expected_run_id:
+            if cur_status in TERMINAL_PROGRAM_STATES:
+                return False
+            if cur_status == "cancelling" and new_status in ("queued", "generating"):
+                return False
+
+    payload = dict(status_data)
+    if expected_run_id and not payload.get("run_id"):
+        payload["run_id"] = expected_run_id
+    if new_status in ("queued", "generating"):
+        payload.setdefault("last_heartbeat_at", time.time())
+
+    _generation_status[project_id] = payload
+    r = _get_redis_client()
+    if r:
+        try:
+            import json
+            status_key = f"status:program_gen:{project_id}"
+            r.set(status_key, json.dumps(payload), ex=3600)
+        except Exception as e:
+            logger.debug(f"Redis status persistence error: {e}")
+    return True
+
+
+def _get_generation_status(project_id: str) -> Dict[str, Any]:
+    """
+    Get generation status across processes via Redis with in-memory fallback.
+    Detects container restarts (INTERRUPTED), hard deadlines / stalls (TIMED_OUT),
+    and orphaned cancelling states without ever restarting a terminal job.
+    """
+    status_data = _read_raw_generation_status(project_id)
+    cur_status = status_data.get("status", "idle")
+    run_id = status_data.get("run_id")
+
+    if cur_status in ACTIVE_PROGRAM_STATES:
         started_at = status_data.get("started_at", 0)
+        last_hb = status_data.get("last_heartbeat_at") or started_at
         now = time.time()
         elapsed = now - started_at if started_at else 0
 
-        should_expire = False
-        expire_reason = ""
+        next_terminal = None
+        reason = ""
 
-        # 1. Container restart detection:
-        # If the task was started BEFORE this current container process booted up,
-        # its background thread was abruptly killed when Docker recreated/restarted the container.
+        # 1. Container restart detection: background thread died when backend restarted
         if started_at and started_at < (SERVER_BOOT_TIME - 5.0):
-            should_expire = True
-            expire_reason = "Previous generation was interrupted when the backend container restarted. Please click Generate Program to start fresh."
+            next_terminal = "interrupted"
+            reason = "Previous generation was interrupted when the backend container restarted. Please click Generate Program to start fresh."
 
-        # 2. Hard timeout: Parallel map-reduce with multiple chunks should complete well within 20 minutes.
-        elif elapsed > 1200:
-            should_expire = True
-            expire_reason = "Generation timed out after 20 minutes. Please click Generate Program to start fresh."
+        # 2. Hard maximum runtime deadline (20 minutes)
+        elif cur_status in ("queued", "generating") and elapsed > PROGRAM_MAX_RUNTIME_SECONDS:
+            next_terminal = "timed_out"
+            reason = "Generation timed out after 20 minutes. Please click Generate Program to start fresh."
 
-        # 3. AI Service is completely down (after giving 45s grace period)
-        elif elapsed > 45:
-            try:
-                from llm.qwen_health import is_qwen_healthy
-                if not is_qwen_healthy():
-                    should_expire = True
-                    expire_reason = "AI services are currently unavailable. Please ensure the AI service is running and try again."
-            except Exception:
-                pass
+        # 3. Stall / heartbeat timeout (no progress for 5 minutes)
+        elif cur_status in ("queued", "generating") and last_hb and (now - last_hb) > PROGRAM_STALL_TIMEOUT_SECONDS:
+            next_terminal = "timed_out"
+            reason = "Generation stalled with no progress for 5 minutes. Please click Generate Program to start fresh."
 
-        if should_expire:
+        # 4. Graceful finalize if cancelling worker never reported back within 45s
+        elif cur_status == "cancelling":
+            cancelling_at = status_data.get("cancelling_at") or now
+            if (now - cancelling_at) > 45:
+                next_terminal = "cancelled"
+                reason = "Program generation cancelled by user."
+
+        if next_terminal:
             logger.warning(
-                f"Program generation for project {project_id} expired ({int(elapsed)}s elapsed). "
-                f"Reason: {expire_reason}"
+                f"Program generation for project {project_id} (run={run_id}) -> {next_terminal} "
+                f"({int(elapsed)}s elapsed). Reason: {reason}"
             )
-            status_data = {
-                "status": "failed",
-                "error": expire_reason,
-                "failed_at": now,
+            _mark_program_cancelled(project_id, run_id)
+            terminal_payload = {
+                "status": next_terminal,
+                "run_id": run_id,
+                "error": reason if next_terminal in ("timed_out", "interrupted", "failed") else None,
+                "ended_at": now,
             }
-            _set_generation_status(project_id, status_data)
-            _release_generation_lock(project_id)
+            _set_generation_status(project_id, terminal_payload, expected_run_id=run_id)
+            _release_generation_lock(project_id, run_id=run_id)
+            return _read_raw_generation_status(project_id)
 
     return status_data
 
@@ -1169,6 +1247,7 @@ def _run_program_generation(
     project_id: str,
     user_id: str,
     previous_program_version_id: Optional[str] = None,
+    run_id: Optional[str] = None,
 ):
     """Background task: generate program items from current project data."""
     from db import (
@@ -1178,21 +1257,29 @@ def _run_program_generation(
     from agents.program_agent import ProgramAgent
     from agents.brief_agent import format_project_context
 
+    run_id = run_id or str(uuid.uuid4())
     gen_started_at = time.time()
-    deadline_ts = gen_started_at + 1200.0
+    deadline_ts = gen_started_at + float(PROGRAM_MAX_RUNTIME_SECONDS)
     _set_generation_status(project_id, {
         "status": "generating",
+        "run_id": run_id,
         "error": None,
         "step": "Synthesizing spatial and functional criteria from active workspace cards and sources...",
         "started_at": gen_started_at,
-    })
+        "last_heartbeat_at": gen_started_at,
+    }, expected_run_id=run_id)
 
     db = SessionLocal()
     try:
         project = db.query(Project).filter(Project.id == project_id).first()
         if not project:
             logger.error(f"Program generation: project {project_id} not found")
-            _generation_status[project_id] = {"status": "failed", "error": "Project not found"}
+            _set_generation_status(project_id, {
+                "status": "failed",
+                "run_id": run_id,
+                "error": "Project not found",
+                "ended_at": time.time(),
+            }, expected_run_id=run_id)
             return
 
         # 1. Fetch active Brief Cards (accepted and pending)
@@ -1313,25 +1400,33 @@ def _run_program_generation(
         print(banner)
         logger.info(banner)
 
-        if _is_program_cancelled(project_id):
-            print(f"\n[REFLECT] ⏹ Program generation halted before agent call for project {project_id} (cancelled by user).\n")
-            logger.info(f"Program generation halted before agent call for project {project_id}")
+        if _is_program_cancelled(project_id, run_id):
+            print(f"\n[REFLECT] ⏹ Program generation halted before agent call for project {project_id} (run={run_id}).\n")
+            logger.info(f"Program generation halted before agent call for project {project_id} (run={run_id})")
+            _set_generation_status(project_id, {
+                "status": "cancelled",
+                "run_id": run_id,
+                "error": None,
+                "ended_at": time.time(),
+            }, expected_run_id=run_id)
             db.rollback()
             return
 
         def _prog_cb(step_msg: str):
-            if _is_program_cancelled(project_id):
+            if _is_program_cancelled(project_id, run_id):
                 raise RuntimeError("Program generation cancelled by user.")
             if time.time() > deadline_ts:
                 raise TimeoutError("Generation timed out after 20 minutes. Please click Generate Program to start fresh.")
             _set_generation_status(project_id, {
                 "status": "generating",
+                "run_id": run_id,
                 "error": None,
                 "step": step_msg,
                 "started_at": gen_started_at,
+                "last_heartbeat_at": time.time(),
                 "active_cards_count": len(brief_cards),
                 "sources_count": len(source_docs),
-            })
+            }, expected_run_id=run_id)
 
         agent = ProgramAgent()
         result = agent.generate_program(
@@ -1341,23 +1436,35 @@ def _run_program_generation(
             previous_program_version=previous_version_num,
             source_documents=source_docs,
             progress_cb=_prog_cb,
-            cancel_check=lambda: _is_program_cancelled(project_id),
+            cancel_check=lambda: _is_program_cancelled(project_id, run_id),
             deadline_ts=deadline_ts,
         )
 
-        if _is_program_cancelled(project_id):
-            print(f"\n[REFLECT] ⏹ Program generation halted before saving items for project {project_id} (cancelled by user).\n")
-            logger.info(f"Program generation halted before saving items for project {project_id}")
+        # Ownership & terminal-state guard before ANY database mutation
+        cur_state = _read_raw_generation_status(project_id)
+        if _is_program_cancelled(project_id, run_id) or (
+            cur_state.get("run_id") and cur_state.get("run_id") != run_id
+        ) or cur_state.get("status") in TERMINAL_PROGRAM_STATES:
+            print(f"\n[REFLECT] ⏹ Program generation halted before saving items for project {project_id} (run={run_id}).\n")
+            logger.info(f"Program generation halted before DB write for project {project_id} (run={run_id})")
+            _set_generation_status(project_id, {
+                "status": "cancelled",
+                "run_id": run_id,
+                "error": None,
+                "ended_at": time.time(),
+            }, expected_run_id=run_id)
             db.rollback()
             return
 
         if time.time() > deadline_ts:
-            logger.warning(f"Program generation exceeded 1200s hard deadline for project {project_id}; discarding late output.")
+            logger.warning(f"Program generation exceeded {PROGRAM_MAX_RUNTIME_SECONDS}s hard deadline for project {project_id} (run={run_id}); discarding late output.")
+            _mark_program_cancelled(project_id, run_id)
             _set_generation_status(project_id, {
-                "status": "failed",
+                "status": "timed_out",
+                "run_id": run_id,
                 "error": "Generation timed out after 20 minutes. Please click Generate Program to start fresh.",
-                "failed_at": time.time(),
-            })
+                "ended_at": time.time(),
+            }, expected_run_id=run_id)
             db.rollback()
             return
 
@@ -1460,6 +1567,7 @@ def _run_program_generation(
         coverage_audit = result.get("coverage_audit", {})
         _set_generation_status(project_id, {
             "status": "completed",
+            "run_id": run_id,
             "error": None,
             "item_count": len(result["program_items"]),
             "question_count": len(result["ai_questions"]),
@@ -1467,28 +1575,46 @@ def _run_program_generation(
             "sources_count": len(source_docs),
             "coverage_audit": coverage_audit,
             "completed_at": time.time(),
-        })
+            "ended_at": time.time(),
+        }, expected_run_id=run_id)
 
         logger.info(
-            f"Program generation complete for project {project_id}: "
+            f"Program generation complete for project {project_id} (run={run_id}): "
             f"{len(result['program_items'])} items, {len(result['ai_questions'])} questions."
         )
 
+    except TimeoutError as te:
+        logger.warning(f"Program generation timed out for project {project_id} (run={run_id}): {te}")
+        _mark_program_cancelled(project_id, run_id)
+        _set_generation_status(project_id, {
+            "status": "timed_out",
+            "run_id": run_id,
+            "error": str(te) or "Generation timed out after 20 minutes. Please click Generate Program to start fresh.",
+            "ended_at": time.time(),
+        }, expected_run_id=run_id)
+        db.rollback()
     except Exception as e:
-        if _is_program_cancelled(project_id) or "cancelled by user" in str(e).lower():
-            logger.info(f"Program generation cancelled cleanly for project {project_id}")
-            _set_generation_status(project_id, {"status": "idle"})
+        if _is_program_cancelled(project_id, run_id) or "cancelled by user" in str(e).lower():
+            logger.info(f"Program generation cancelled cleanly for project {project_id} (run={run_id})")
+            _set_generation_status(project_id, {
+                "status": "cancelled",
+                "run_id": run_id,
+                "error": None,
+                "ended_at": time.time(),
+            }, expected_run_id=run_id)
             db.rollback()
         else:
-            logger.error(f"Program generation failed for project {project_id}: {e}", exc_info=True)
+            logger.error(f"Program generation failed for project {project_id} (run={run_id}): {e}", exc_info=True)
             _set_generation_status(project_id, {
                 "status": "failed",
+                "run_id": run_id,
                 "error": _sanitize_program_error(e),
                 "failed_at": time.time(),
-            })
+                "ended_at": time.time(),
+            }, expected_run_id=run_id)
             db.rollback()
     finally:
-        _release_generation_lock(project_id)
+        _release_generation_lock(project_id, run_id=run_id)
         db.close()
 
 
@@ -1528,14 +1654,15 @@ def generate_program(
             db.rollback()
             raise HTTPException(status_code=500, detail=f"Failed to publish existing Program draft: {str(e)}")
 
-    # Guard against concurrent duplicate generation runs
-    if not _acquire_generation_lock(project_id, ttl_seconds=1200):
+    # Guard against concurrent duplicate generation runs with run_id ownership
+    run_id = str(uuid.uuid4())
+    if not _acquire_generation_lock(project_id, run_id=run_id, ttl_seconds=PROGRAM_MAX_RUNTIME_SECONDS):
         raise HTTPException(
             status_code=409,
             detail="Program generation is already in progress for this project. Please wait for the current run to finish."
         )
 
-    # Clear any previous cancellation flags before starting program generation
+    # Clear legacy project-level cancellation flags before starting this new run_id
     r = _get_redis_client()
     if r:
         try:
@@ -1548,7 +1675,7 @@ def generate_program(
     from llm.qwen_health import check_qwen_health
     health = check_qwen_health()
     if not health.get("healthy"):
-        _release_generation_lock(project_id)
+        _release_generation_lock(project_id, run_id=run_id)
         raise HTTPException(
             status_code=503,
             detail="AI services are temporarily unavailable. Please try again later."
@@ -1563,7 +1690,7 @@ def generate_program(
     sources = db.query(Source).filter(Source.project_id == project_id).all()
 
     if not active_cards and not sources:
-        _release_generation_lock(project_id)
+        _release_generation_lock(project_id, run_id=run_id)
         raise HTTPException(
             status_code=400,
             detail="No project information available for Program generation. Please upload documents or add Brief cards first."
@@ -1577,18 +1704,21 @@ def generate_program(
     prev_prog_version_id = prev_prog_version.id if prev_prog_version else None
 
     logger.info(
-        f"Starting program generation for project {project_id}: "
+        f"Starting program generation for project {project_id} (run={run_id}): "
         f"{len(active_cards)} active cards, {len(sources)} sources, "
         f"prev program: {'V' + str(prev_prog_version.version_number) if prev_prog_version else 'None'}"
     )
 
+    now_ts = time.time()
     _set_generation_status(project_id, {
-        "status": "generating",
+        "status": "queued",
+        "run_id": run_id,
         "error": None,
         "active_cards_count": len(active_cards),
         "sources_count": len(sources),
-        "step": f"Analyzing {len(active_cards)} active Brief cards and {len(sources)} source documents...",
-        "started_at": time.time(),
+        "step": f"Queued analysis for {len(active_cards)} active Brief cards and {len(sources)} source documents...",
+        "started_at": now_ts,
+        "last_heartbeat_at": now_ts,
     })
 
     background_tasks.add_task(
@@ -1596,10 +1726,12 @@ def generate_program(
         project_id,
         user.id,
         prev_prog_version_id,
+        run_id,
     )
 
     return {
-        "status": "generating",
+        "status": "queued",
+        "run_id": run_id,
         "message": f"Program generation started from {len(active_cards)} active Brief cards and {len(sources)} source documents.",
         "cleaned_rejected_cards": cleaned_rejected_count,
         "active_cards_count": len(active_cards),
@@ -1612,24 +1744,57 @@ def generate_program(
 @router.post("/api/projects/{project_id}/program/status/reset")
 def reset_program_generation_status(
     project_id: str,
+    body: dict = None,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """
-    Manually reset/dismiss any stuck or interrupted Program generation status.
+    Cancel an active Program generation run (transitioning QUEUED -> CANCELLED or
+    GENERATING -> CANCELLING) or dismiss a terminal status when dismiss=True.
     """
     _get_user_project(db, project_id, user.id)
+    cur = _read_raw_generation_status(project_id)
+    cur_status = cur.get("status", "idle")
+    cur_run_id = cur.get("run_id")
+    dismiss = bool((body or {}).get("dismiss", False))
+
+    if cur_status in ACTIVE_PROGRAM_STATES:
+        _mark_program_cancelled(project_id, cur_run_id)
+        if cur_status == "queued":
+            _set_generation_status(project_id, {
+                "status": "cancelled",
+                "run_id": cur_run_id,
+                "error": None,
+                "ended_at": time.time(),
+            }, expected_run_id=cur_run_id)
+            _release_generation_lock(project_id, run_id=cur_run_id)
+            print(f"\n[REFLECT] ⏹ Cancelled queued Program Generation for project {project_id} (run={cur_run_id})\n")
+            return {"status": "cancelled", "run_id": cur_run_id, "message": "Program generation cancelled."}
+
+        _set_generation_status(project_id, {
+            "status": "cancelling",
+            "run_id": cur_run_id,
+            "error": None,
+            "step": "Stopping program generation...",
+            "started_at": cur.get("started_at", time.time()),
+            "last_heartbeat_at": cur.get("last_heartbeat_at", time.time()),
+            "cancelling_at": cur.get("cancelling_at") or time.time(),
+            "active_cards_count": cur.get("active_cards_count", 0),
+            "sources_count": cur.get("sources_count", 0),
+        }, expected_run_id=cur_run_id)
+        print(f"\n[REFLECT] ⏹ Stop/Cancel Program Generation requested for project {project_id} (run={cur_run_id})\n")
+        return {"status": "cancelling", "run_id": cur_run_id, "message": "Stopping program generation..."}
+
+    if cur_status in TERMINAL_PROGRAM_STATES and not dismiss:
+        return {
+            "status": cur_status,
+            "run_id": cur_run_id,
+            "message": f"Generation is already in terminal state '{cur_status}'.",
+        }
+
     _release_generation_lock(project_id)
     _set_generation_status(project_id, {"status": "idle"})
-    r = _get_redis_client()
-    if r:
-        try:
-            r.set(f"reflect:cancelled:program:{project_id}", "1", ex=900)
-            r.set(f"reflect:cancelled:{project_id}", "1", ex=900)
-        except Exception:
-            pass
-    print(f"\n[REFLECT] ⏹ Stop/Reset Program Generation received for project {project_id}\n")
-    return {"status": "ok", "message": "Program generation status reset successfully."}
+    return {"status": "idle", "message": "Program generation status reset successfully."}
 
 
 # ── Brief Version Management ──────────────────────────────────────────────────

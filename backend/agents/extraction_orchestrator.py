@@ -142,10 +142,9 @@ def run_extraction_pipeline(project_id: str, source_ids: List[str], job_id: str,
             try:
                 from tasks.queue import get_redis_connection
                 r = get_redis_connection()
-                if r.exists(f"reflect:cancelled:{project_id}"):
-                    logger.info(f"[{project_id}] Extraction stopped by user via Redis. Terminating pipeline.")
-                    _update_job(db, job_id, "completed", step="Extraction stopped by user — Extracted data saved", cards_generated=completed_count, questions_count=total_count)
-                    r.delete(f"reflect:cancelled:{project_id}")
+                if r.exists(f"reflect:cancelled:job:{job_id}") or r.exists(f"reflect:cancelled:{project_id}"):
+                    logger.info(f"[{project_id}] Extraction stopped by user via Redis (job={job_id}). Terminating pipeline.")
+                    _update_job(db, job_id, "cancelled", step="Extraction cancelled by user", cards_generated=completed_count, questions_count=total_count)
                     return True
             except Exception:
                 pass
@@ -173,6 +172,10 @@ def run_extraction_pipeline(project_id: str, source_ids: List[str], job_id: str,
                     questions_count=total_count
                 )
             except Exception as e:
+                if _check_user_cancelled() or "cancelled" in str(e).lower() or "halted" in str(e).lower():
+                    db.rollback()
+                    _update_job(db, job_id, "cancelled", step="Extraction cancelled by user", cards_generated=completed_count, questions_count=total_count)
+                    return
                 failed_docs.append(source.file_name)
                 logger.warning(f"Extraction error for text document {source.file_name}: {e}")
                 _update_job(
@@ -233,6 +236,10 @@ def run_extraction_pipeline(project_id: str, source_ids: List[str], job_id: str,
                             failed_docs.append(rem_source.file_name)
                         break
                     except Exception as e:
+                        if _check_user_cancelled() or "cancelled" in str(e).lower() or "halted" in str(e).lower():
+                            db.rollback()
+                            _update_job(db, job_id, "cancelled", step="Extraction cancelled by user", cards_generated=completed_count, questions_count=total_count)
+                            return
                         failed_docs.append(source.file_name)
                         logger.warning(f"Extraction error for {source.file_name}: {e}")
                         err_str = str(e).lower()
@@ -258,6 +265,10 @@ def run_extraction_pipeline(project_id: str, source_ids: List[str], job_id: str,
                             db.rollback()
                         except Exception:
                             pass
+
+        if _check_user_cancelled():
+            db.rollback()
+            return
 
         db.commit()
 
@@ -351,26 +362,24 @@ def _extract_source_text_background(
         logger.info(f"Source {source.id} ({source.file_name}) was cancelled or deleted before extraction started.")
         return ""
 
-    # Page checkpoint callback: persist each page extraction incrementally and update job progress
+    # Page checkpoint callback: check cancellation BEFORE persisting any page text
     def on_page_completed(page_num: int, total_pages: int, current_text: str):
         try:
-            source.extracted_text = current_text
-            db.commit()
-
-            # Check if user stopped/cancelled extraction
+            if is_extraction_cancelled(source_id=source.id, file_path=abs_path, project_id=source.project_id):
+                raise RuntimeError("Extraction cancelled by user")
             try:
                 from tasks.queue import get_redis_connection
                 r = get_redis_connection()
-                if r.exists(f"reflect:cancelled:{source.project_id}"):
-                    logger.info(f"Cancellation flag detected for project {source.project_id}. Halting on page {page_num}.")
-                    source.processing_status = "extracted"
-                    source.approval_status = "pending_review"
-                    db.commit()
+                if (job_id and r.exists(f"reflect:cancelled:job:{job_id}")) or r.exists(f"reflect:cancelled:{source.project_id}"):
+                    logger.info(f"Cancellation flag detected for project {source.project_id} (job={job_id}). Halting on page {page_num}.")
                     raise RuntimeError("Extraction cancelled by user")
             except RuntimeError:
                 raise
             except Exception:
                 pass
+
+            source.extracted_text = current_text
+            db.commit()
 
             if job_id:
                 if total_docs > 1:
@@ -402,6 +411,8 @@ def _extract_source_text_background(
             on_page_completed=on_page_completed,
             existing_text=source.extracted_text,
         )
+        if is_extraction_cancelled(source_id=source.id, file_path=abs_path, project_id=source.project_id):
+            raise RuntimeError("Extraction cancelled by user")
         source.extracted_text = text or f"[{source.file_name} — No readable text found]"
         source.processing_status = "extracted"
         source.approval_status = "pending_review"

@@ -415,6 +415,174 @@ class ProductionReadinessTests(unittest.TestCase):
         self.db.refresh(ai_item)
         self.assertEqual(ai_item.created_by, "ARCHITECT")
 
+    def test_program_state_machine_terminal_immutability_and_run_id_ownership(self):
+        """Verify terminal states cannot be overwritten and stale run_ids cannot mutate newer runs or locks."""
+        from routes.program import (
+            _acquire_generation_lock,
+            _release_generation_lock,
+            _set_generation_status,
+            _read_raw_generation_status,
+            _generation_status,
+        )
+        pid = self.project.id
+        run_old = "run-old-1"
+        run_new = "run-new-2"
+        _generation_status.pop(pid, None)
+        _release_generation_lock(pid)
+
+        self.assertTrue(_acquire_generation_lock(pid, run_id=run_old, ttl_seconds=60))
+        self.assertFalse(_acquire_generation_lock(pid, run_id=run_new, ttl_seconds=60))
+
+        self.assertTrue(_set_generation_status(pid, {"status": "generating", "run_id": run_old}, expected_run_id=run_old))
+        self.assertTrue(_set_generation_status(pid, {"status": "timed_out", "run_id": run_old, "error": "Timed out"}, expected_run_id=run_old))
+
+        # Late progress callback for the SAME timed-out run must be rejected
+        self.assertFalse(_set_generation_status(pid, {"status": "generating", "run_id": run_old, "step": "Late pass"}, expected_run_id=run_old))
+        self.assertEqual(_read_raw_generation_status(pid)["status"], "timed_out")
+
+        # Start a new run explicitly, then verify old worker cannot release its lock or overwrite its status
+        _release_generation_lock(pid, run_id=run_old)
+        self.assertTrue(_acquire_generation_lock(pid, run_id=run_new, ttl_seconds=60))
+        self.assertTrue(_set_generation_status(pid, {"status": "generating", "run_id": run_new}))
+
+        self.assertFalse(_set_generation_status(pid, {"status": "cancelled", "run_id": run_old}, expected_run_id=run_old))
+        _release_generation_lock(pid, run_id=run_old)
+        self.assertFalse(_acquire_generation_lock(pid, run_id="run-3", ttl_seconds=60))
+        self.assertEqual(_read_raw_generation_status(pid)["run_id"], run_new)
+        _release_generation_lock(pid, run_id=run_new)
+
+    def test_program_timeout_and_container_restart_stay_terminal_across_polling(self):
+        """Verify deadline/stall timeouts and container restarts transition to terminal states and never restart."""
+        import time
+        from routes import program as prog_mod
+        pid = self.project.id
+        run_id = "run-timeout-test"
+        prog_mod._release_generation_lock(pid)
+
+        # 1. Stall timeout (started after SERVER_BOOT_TIME, heartbeat stale) -> timed_out and stays timed_out
+        orig_stall = prog_mod.PROGRAM_STALL_TIMEOUT_SECONDS
+        try:
+            prog_mod.PROGRAM_STALL_TIMEOUT_SECONDS = 5
+            prog_mod._set_generation_status(pid, {
+                "status": "generating",
+                "run_id": run_id,
+                "started_at": prog_mod.SERVER_BOOT_TIME + 1,
+                "last_heartbeat_at": time.time() - 10,
+            })
+            st1 = prog_mod._get_generation_status(pid)
+            st2 = prog_mod._get_generation_status(pid)
+            self.assertEqual(st1["status"], "timed_out")
+            self.assertEqual(st2["status"], "timed_out")
+        finally:
+            prog_mod.PROGRAM_STALL_TIMEOUT_SECONDS = orig_stall
+
+        # 2. Container restart detection -> interrupted
+        prog_mod._set_generation_status(pid, {
+            "status": "generating",
+            "run_id": "run-restart-test",
+            "started_at": prog_mod.SERVER_BOOT_TIME - 60,
+            "last_heartbeat_at": time.time(),
+        })
+        st3 = prog_mod._get_generation_status(pid)
+        self.assertEqual(st3["status"], "interrupted")
+        self.assertEqual(prog_mod._get_generation_status(pid)["status"], "interrupted")
+
+    def test_program_cancel_queued_and_generating_transitions(self):
+        """Verify Stop transitions queued->cancelled, generating->cancelling, and preserves timed_out."""
+        import time
+        from routes.program import (
+            _set_generation_status,
+            _read_raw_generation_status,
+            _release_generation_lock,
+            reset_program_generation_status,
+        )
+        pid = self.project.id
+        _release_generation_lock(pid)
+
+        _set_generation_status(pid, {"status": "queued", "run_id": "r-q", "started_at": time.time()})
+        res_q = reset_program_generation_status(pid, user=self.user, db=self.db)
+        self.assertEqual(res_q["status"], "cancelled")
+        self.assertEqual(_read_raw_generation_status(pid)["status"], "cancelled")
+
+        _set_generation_status(pid, {"status": "generating", "run_id": "r-g", "started_at": time.time(), "last_heartbeat_at": time.time()})
+        res_g = reset_program_generation_status(pid, user=self.user, db=self.db)
+        self.assertEqual(res_g["status"], "cancelling")
+        # Progress callback cannot revert cancelling back to generating
+        self.assertFalse(_set_generation_status(pid, {"status": "generating", "run_id": "r-g", "step": "Late"}, expected_run_id="r-g"))
+
+        # Terminal timed_out is preserved unless dismiss=True
+        _set_generation_status(pid, {"status": "timed_out", "run_id": "r-t", "error": "Timed out"})
+        res_t = reset_program_generation_status(pid, user=self.user, db=self.db)
+        self.assertEqual(res_t["status"], "timed_out")
+        self.assertEqual(_read_raw_generation_status(pid)["status"], "timed_out")
+
+    def test_program_agent_concurrent_passes_cancel_mid_batch_without_running_queued(self):
+        """Verify 4-way concurrent passes abort on cancellation and never start subsequent queued batches."""
+        from agents.program_agent import ProgramAgent
+        agent = ProgramAgent()
+        executed_passes = []
+        cancelled = {"flag": False}
+
+        def fake_pass(pass_idx, total_passes, *args, **kwargs):
+            executed_passes.append(pass_idx)
+            if pass_idx == 0:
+                cancelled["flag"] = True
+            return {
+                "pass_idx": pass_idx,
+                "data": {},
+                "items": [],
+                "questions": [],
+                "non_relevant": [],
+                "errors": [],
+            }
+
+        agent._run_single_chunk_pass = fake_pass
+        cards = [{"id": f"c{i}", "title": f"Card {i}", "content": "Space", "category": "SPATIAL"} for i in range(60)]
+        with self.assertRaises(RuntimeError) as ctx:
+            agent._generate_chunked_program(
+                project_context="Project: Test",
+                brief_cards=cards,
+                chunk_size=10,
+                cancel_check=lambda: cancelled["flag"],
+            )
+        self.assertIn("cancelled", str(ctx.exception).lower())
+        # Batch 2 (passes 4 and 5) must never start after cancellation
+        self.assertNotIn(4, executed_passes)
+        self.assertNotIn(5, executed_passes)
+
+    def test_reparse_cancel_marks_job_cancelling_and_preserves_existing_text(self):
+        """Verify cancel_sources_extraction transitions active jobs to cancelling and preserves approved data."""
+        from db import Source, ProcessingJob
+        from routes.sources import cancel_sources_extraction
+
+        src = Source(
+            id=str(uuid.uuid4()),
+            project_id=self.project.id,
+            file_name="Brief.pdf",
+            file_type="pdf",
+            storage_path="",
+            extracted_text="Existing approved content",
+            processing_status="extracting",
+            approval_status="approved",
+        )
+        job = ProcessingJob(
+            id=str(uuid.uuid4()),
+            project_id=self.project.id,
+            status="extracting",
+            current_step="Processing Brief.pdf",
+            user_id=self.user.id,
+        )
+        self.db.add_all([src, job])
+        self.db.commit()
+
+        res = cancel_sources_extraction(self.project.id, user=self.user, db=self.db)
+        self.db.refresh(job)
+        self.db.refresh(src)
+        self.assertEqual(res["status"], "cancelling")
+        self.assertEqual(job.status, "cancelling")
+        self.assertEqual(src.extracted_text, "Existing approved content")
+        self.assertEqual(src.approval_status, "approved")
+
 
 if __name__ == "__main__":
     unittest.main()

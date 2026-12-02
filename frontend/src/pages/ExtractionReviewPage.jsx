@@ -317,6 +317,10 @@ export default function ExtractionReviewPage() {
       setSources(prev => prev.map(s => s.id === reparsed.id ? reparsed : s))
       // DO NOT set editing text or show toast here, let the polling handle it when status changes
     } catch (err) {
+      if (extractTimerRef.current) {
+        clearInterval(extractTimerRef.current)
+        extractTimerRef.current = null
+      }
       if (err.message?.includes('AI services') || err.status === 503) {
         setAiFallbackErrorMsg("It might take some time, AI services are temporarily low.")
         setAiFallbackModalOpen(true)
@@ -330,10 +334,6 @@ export default function ExtractionReviewPage() {
         if (Array.isArray(res) && res.length > 0) setSources(res)
       }).catch(() => {})
     } finally {
-      if (extractTimerRef.current) {
-        clearInterval(extractTimerRef.current)
-        extractTimerRef.current = null
-      }
       setActionLoading(false)
     }
   }
@@ -1171,6 +1171,7 @@ export default function ExtractionReviewPage() {
               await cancelSourceExtraction(projectId)
             } catch (err) {
               console.warn('Cancel extraction error:', err)
+              showToast('Could not reach server to cancel extraction: ' + (err.message || 'Unknown error'))
             }
             if (extractTimerRef.current) {
               clearInterval(extractTimerRef.current)
@@ -1179,7 +1180,7 @@ export default function ExtractionReviewPage() {
             setExtractModalOpen(false)
             setReparsing(false)
             setActionLoading(false)
-            showToast('Extraction stopped.')
+            showToast('Extraction cancelled.')
             loadData().catch(() => {})
           }}
           onRunInBackground={() => {

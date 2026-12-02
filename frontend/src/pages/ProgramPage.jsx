@@ -51,6 +51,7 @@ export default function ProgramPage() {
 
   // Generation & Publishing State
   const [isGenerating, setIsGenerating] = useState(false)
+  const [isCancelling, setIsCancelling] = useState(false)
   const [generationStep, setGenerationStep] = useState('')
   const [showGenModal, setShowGenModal] = useState(true)
   const [genElapsedSeconds, setGenElapsedSeconds] = useState(0)
@@ -71,13 +72,23 @@ export default function ProgramPage() {
   }
 
   async function handleCancelGeneration() {
+    if (isCancelling) return
+    setIsCancelling(true)
+    setGenerationStep('Stopping program generation...')
+    try {
+      const res = await resetProgramStatus(projectId)
+      if (res?.status === 'cancelling') {
+        showToastMsg('Stopping program generation...')
+        return
+      }
+    } catch (e) {
+      // Fall through to local cleanup if backend unreachable
+    }
     cleanupPolling()
     setIsGenerating(false)
+    setIsCancelling(false)
     setShowGenModal(false)
-    try {
-      await resetProgramStatus(projectId)
-    } catch (e) { }
-    showToastMsg('Program generation cancelled')
+    showToastMsg('Program generation cancelled.')
     loadData()
   }
 
@@ -154,15 +165,16 @@ export default function ProgramPage() {
       setQuestions(qData || [])
       setPublishedVersions(pubVersions || [])
 
-      // Auto-resume generation tracking if generation is currently in progress on backend
+      // Auto-resume generation tracking ONLY if generation is actively running or cancelling
       const genStatus = sumData?.generation_status?.status
-      if (genStatus === 'generating' && !pollingRef.current) {
+      if ((genStatus === 'queued' || genStatus === 'generating' || genStatus === 'cancelling') && !pollingRef.current) {
+        setIsCancelling(genStatus === 'cancelling')
         startPollingForGeneration(
           sumData.generation_status.active_cards_count,
           sumData.generation_status.sources_count,
           sumData.generation_status.started_at
         )
-      } else if (genStatus === 'failed' && sumData?.generation_status?.error && !error) {
+      } else if ((genStatus === 'failed' || genStatus === 'timed_out' || genStatus === 'interrupted') && sumData?.generation_status?.error && !error) {
         setError(sumData.generation_status.error)
       }
     } catch (err) {
@@ -282,37 +294,46 @@ export default function ProgramPage() {
         ])
 
         const genStatus = updatedSum?.generation_status?.status
-        if (updatedSum?.generation_status?.step) {
+        if (genStatus === 'cancelling') {
+          setIsCancelling(true)
+          setGenerationStep(updatedSum?.generation_status?.step || 'Stopping program generation...')
+        } else if (updatedSum?.generation_status?.step) {
           setGenerationStep(updatedSum.generation_status.step)
         }
 
         if (genStatus === 'completed') {
           cleanupPolling()
+          setError(null)
           setSummary(updatedSum)
           setItems(updatedItems || [])
           setQuestions(updatedQ || [])
           setIsGenerating(false)
+          setIsCancelling(false)
           setSelectedView('working')
           showToastMsg(`✓ Program synthesized successfully! ${updatedItems?.length || 0} items created.`)
-        } else if (genStatus === 'idle') {
+        } else if (genStatus === 'cancelled' || genStatus === 'idle') {
           cleanupPolling()
+          setError(null)
           setIsGenerating(false)
+          setIsCancelling(false)
           setShowGenModal(false)
           setSummary(updatedSum)
           setItems(updatedItems || [])
           setQuestions(updatedQ || [])
-          showToastMsg('Program generation stopped.')
-        } else if (genStatus === 'failed') {
+          showToastMsg('Program generation cancelled.')
+        } else if (genStatus === 'failed' || genStatus === 'timed_out' || genStatus === 'interrupted') {
           cleanupPolling()
           setIsGenerating(false)
+          setIsCancelling(false)
+          setShowGenModal(false)
           const rawErr = updatedSum?.generation_status?.error || 'Generation encountered an error'
           setError(`Program synthesis failed: ${rawErr}`)
-          showToastMsg('✕ Program synthesis failed')
+          showToastMsg(genStatus === 'timed_out' ? '✕ Program synthesis timed out' : '✕ Program synthesis failed')
         } else if (Date.now() - pollStart > 1205000) {
           cleanupPolling()
           setIsGenerating(false)
+          setIsCancelling(false)
           setShowGenModal(false)
-          resetProgramStatus(projectId).catch(() => {})
           setError('Program synthesis failed: Generation timed out after 20 minutes. Please click Generate Program to start fresh.')
           showToastMsg('✕ Program synthesis timed out')
         }
@@ -330,6 +351,8 @@ export default function ProgramPage() {
       setError('Program generation only updates the working draft. Switch to Working Draft first.')
       return
     }
+    setError(null)
+    setIsCancelling(false)
     const initialCards = summary?.active_cards_count || 0
     const initialSources = summary?.sources_count || 0
     startPollingForGeneration(initialCards, initialSources, Math.floor(Date.now() / 1000))
@@ -975,6 +998,7 @@ export default function ProgramPage() {
                   type="button"
                   className="prog-btn prog-btn-outline"
                   onClick={handleCancelGeneration}
+                  disabled={isCancelling}
                   style={{
                     padding: '8px 18px',
                     borderRadius: '8px',
@@ -982,10 +1006,12 @@ export default function ProgramPage() {
                     color: '#ef4444',
                     borderColor: '#fca5a5',
                     fontWeight: 600,
+                    opacity: isCancelling ? 0.65 : 1,
+                    cursor: isCancelling ? 'not-allowed' : 'pointer',
                   }}
                   title="Safely stop program synthesis and reset status"
                 >
-                  Stop Generation
+                  {isCancelling ? 'Stopping...' : 'Stop Generation'}
                 </button>
                 <button
                   type="button"
