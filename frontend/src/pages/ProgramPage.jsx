@@ -293,16 +293,27 @@ export default function ProgramPage() {
           setIsGenerating(false)
           setSelectedView('working')
           showToastMsg(`✓ Program synthesized successfully! ${updatedItems?.length || 0} items created.`)
+        } else if (genStatus === 'idle') {
+          cleanupPolling()
+          setIsGenerating(false)
+          setShowGenModal(false)
+          setSummary(updatedSum)
+          setItems(updatedItems || [])
+          setQuestions(updatedQ || [])
+          showToastMsg('Program generation stopped.')
         } else if (genStatus === 'failed') {
           cleanupPolling()
           setIsGenerating(false)
           const rawErr = updatedSum?.generation_status?.error || 'Generation encountered an error'
           setError(`Program synthesis failed: ${rawErr}`)
           showToastMsg('✕ Program synthesis failed')
-        } else if (Date.now() - pollStart > 900000) {
+        } else if (Date.now() - pollStart > 605000) {
           cleanupPolling()
           setIsGenerating(false)
-          showToastMsg('Program synthesis is taking longer than expected. Refresh in a moment to check results.')
+          setShowGenModal(false)
+          fetch(`/api/projects/${projectId}/program/status/reset`, { credentials: 'include', method: 'POST' }).catch(() => {})
+          setError('Program synthesis failed: Generation timed out after 10 minutes. Please click Generate Program to start fresh.')
+          showToastMsg('✕ Program synthesis timed out')
         }
       } catch (e) {
         // ignore transient errors during poll

@@ -1320,11 +1320,15 @@ def _run_program_generation(
             return
 
         def _prog_cb(step_msg: str):
+            if _is_program_cancelled(project_id):
+                raise RuntimeError("Program generation cancelled by user.")
+            if time.time() > deadline_ts:
+                raise TimeoutError("Generation timed out after 10 minutes. Please click Generate Program to start fresh.")
             _set_generation_status(project_id, {
                 "status": "generating",
                 "error": None,
                 "step": step_msg,
-                "started_at": _get_generation_status(project_id).get("started_at") or time.time(),
+                "started_at": gen_started_at,
                 "active_cards_count": len(brief_cards),
                 "sources_count": len(source_docs),
             })
