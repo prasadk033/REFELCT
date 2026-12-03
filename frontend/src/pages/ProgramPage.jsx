@@ -72,22 +72,15 @@ export default function ProgramPage() {
   }
 
   async function handleCancelGeneration() {
-    if (isCancelling) return
-    setIsCancelling(true)
-    setGenerationStep('Stopping program generation...')
-    try {
-      const res = await resetProgramStatus(projectId)
-      if (res?.status === 'cancelling') {
-        showToastMsg('Stopping program generation...')
-        return
-      }
-    } catch (e) {
-      // Fall through to local cleanup if backend unreachable
-    }
     cleanupPolling()
     setIsGenerating(false)
     setIsCancelling(false)
     setShowGenModal(false)
+    try {
+      await resetProgramStatus(projectId)
+    } catch (e) {
+      // Ignore transient cancel errors; backend run_id guard prevents late writes
+    }
     showToastMsg('Program generation cancelled.')
     loadData()
   }
@@ -165,10 +158,10 @@ export default function ProgramPage() {
       setQuestions(qData || [])
       setPublishedVersions(pubVersions || [])
 
-      // Auto-resume generation tracking ONLY if generation is actively running or cancelling
+      // Auto-resume generation tracking ONLY if generation is actively running (not cancelling/terminal)
       const genStatus = sumData?.generation_status?.status
-      if ((genStatus === 'queued' || genStatus === 'generating' || genStatus === 'cancelling') && !pollingRef.current) {
-        setIsCancelling(genStatus === 'cancelling')
+      if ((genStatus === 'queued' || genStatus === 'generating') && !pollingRef.current) {
+        setIsCancelling(false)
         startPollingForGeneration(
           sumData.generation_status.active_cards_count,
           sumData.generation_status.sources_count,

@@ -29,6 +29,17 @@ ALLOWED_EXTENSIONS = {
 }
 
 
+def _clear_sources_cancellation(sources_list, project_id: str) -> None:
+    """Clear stale Redis & in-memory cancellation flags for sources before queueing extraction."""
+    try:
+        from documents.loader import clear_cancelled
+        for s in sources_list:
+            abs_p = file_store.get_absolute_path(s.storage_path) if s.storage_path else None
+            clear_cancelled(source_id=s.id, file_path=abs_p, project_id=project_id)
+    except Exception:
+        pass
+
+
 def _extract_source_text(source: Source, db: Optional[Session] = None) -> str:
     """Extract raw text or image vision analysis strictly based on user contains_images selection."""
     from documents.loader import is_extraction_cancelled
@@ -434,13 +445,7 @@ def extract_all_sources(
     db.commit()
 
     # Clear any stale Redis & in-memory cancellation flags before starting new extraction
-    try:
-        from documents.loader import clear_cancelled
-        for s in sources_to_extract:
-            abs_p = file_store.get_absolute_path(s.storage_path) if s.storage_path else None
-            clear_cancelled(source_id=s.id, file_path=abs_p, project_id=project_id)
-    except Exception:
-        pass
+    _clear_sources_cancellation(sources_to_extract, project_id)
 
     source_ids = [s.id for s in sources_to_extract]
     try:
@@ -514,11 +519,7 @@ def reparse_single_source(
     db.commit()
 
     # Clear any stale Redis & in-memory cancellation flags before starting re-extraction
-    try:
-        from documents.loader import clear_cancelled
-        clear_cancelled(source_id=source.id, project_id=project_id)
-    except Exception:
-        pass
+    _clear_sources_cancellation([source], project_id)
 
     try:
         enqueue_extraction_job(project_id, [source.id], job_id, user.id)
@@ -657,6 +658,7 @@ def approve_all_sources(
             s.processing_status = "extracting"
             s.approval_status = "pending"
         db.commit()
+        _clear_sources_cancellation(unextracted, project_id)
         enqueue_extraction_job(project_id, [s.id for s in unextracted], job_id, user.id)
 
     # Approve ONLY sources that have completed extraction with non-empty text
