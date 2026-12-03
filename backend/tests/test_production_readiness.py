@@ -589,6 +589,16 @@ class ProductionReadinessTests(unittest.TestCase):
         self.assertEqual(src.extracted_text, "Existing approved content")
         self.assertEqual(src.approval_status, "approved")
 
+    def test_clear_cancelled_releases_source_and_project_flags_for_reextract(self):
+        """Verify cancel_extraction + clear_cancelled allows immediate re-extraction of the same source."""
+        from documents.loader import cancel_extraction, is_extraction_cancelled, clear_cancelled
+        src_id = str(uuid.uuid4())
+        pid = self.project.id
+        cancel_extraction(source_id=src_id, project_id=pid)
+        self.assertTrue(is_extraction_cancelled(source_id=src_id, project_id=pid))
+        clear_cancelled(source_id=src_id, project_id=pid)
+        self.assertFalse(is_extraction_cancelled(source_id=src_id, project_id=pid))
+
 
 if __name__ == "__main__":
     unittest.main()

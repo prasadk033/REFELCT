@@ -433,11 +433,12 @@ def extract_all_sources(
     db.add(job)
     db.commit()
 
-    # Clear any stale Redis cancellation flag before starting new extraction
+    # Clear any stale Redis & in-memory cancellation flags before starting new extraction
     try:
-        from tasks.queue import get_redis_connection
-        r = get_redis_connection()
-        r.delete(f"reflect:cancelled:{project_id}")
+        from documents.loader import clear_cancelled
+        for s in sources_to_extract:
+            abs_p = file_store.get_absolute_path(s.storage_path) if s.storage_path else None
+            clear_cancelled(source_id=s.id, file_path=abs_p, project_id=project_id)
     except Exception:
         pass
 
